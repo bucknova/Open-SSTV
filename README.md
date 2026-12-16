@@ -157,8 +157,11 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history. &nbsp;|&nbsp;
   the decoder measures the signal-to-noise ratio (SNR) of the 1900 Hz
   leader in the VIS header. Pixel demodulation now uses a filter centered
   on the image tones (1500-2300 Hz) in place of the fixed 1000-2500 Hz
-  filter. The width adjusts automatically, narrow for weak signals and
-  wide for strong signals. Sync detection is unchanged.
+  filter. The width follows the measured SNR, wider for strong signals.
+  From about 8 dB SNR up it never drops below a per-mode minimum that is
+  exactly as sharp as the old filter, so callsigns and other text stay as
+  readable; on weaker signals it narrows further to bring the picture out
+  of the noise. Sync detection is unchanged.
 - **Sync start** -- if you tune in late or miss the VIS header in noise,
   enable Weak-signal mode under Settings → Audio → Receive. About 10
   seconds later the image appears, starting with the lines received in

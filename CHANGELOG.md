@@ -25,10 +25,17 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **Automatic pixel filtering visibly reduces noise in received images.**
-  PSNR relative to the source image improved by about 3.5–4.5 dB at
-  0–5 dB SNR and 2 dB at 10 dB SNR (2500 Hz bandwidth). Strong signals
-  give sharper images, with gains of several dB in Martin and Scottie.
+- **Automatic pixel filtering keeps images as sharp as before and makes
+  them less noisy.** From about 8 dB SNR up the filter is never softer
+  than the old one, so callsigns and other text stay as readable. On
+  weaker signals it narrows further to bring the picture out of the
+  noise. On synthetic signals, photos come out about 3.5 dB (PSNR) less
+  noisy at 0–5 dB SNR and 1.5 dB at 10–15 dB; images with sharp edges
+  and text gain about 1–1.5 dB at 0–5 dB and come out about the same at
+  10–15 dB. Strong signals (20–25 dB SNR) gain about 1.5–3 dB on both.
+  SNR is measured in a 2500 Hz bandwidth. On air, two copies of one
+  Martin M2 image at about 11 dB SNR came out about the same as with the
+  old filter.
 
 ### Fixed
 

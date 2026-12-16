@@ -297,60 +297,62 @@ def test_demod_bandwidth_for_snr_defaults_when_unmeasured(snr: float | None) -> 
     assert demod_bandwidth_for_snr(snr) == DEMOD_BW_DEFAULT_HZ
 
 
-def test_demod_bandwidth_rgb_modes_widen_with_pixel_rate() -> None:
-    """RGB modes get a wider cutoff the faster their pixels, above ~5 dB;
-    YCbCr modes (PD, Robot 36) keep the general table."""
+def test_demod_bandwidth_keeps_old_sharpness() -> None:
+    """With a mode known and a usable signal, the cutoff never drops below
+    the old demodulator's sharpness for the mode's pixel time (fast
+    pixels need more); above that floor the general table applies. On
+    very weak signals the floor ramps out and the narrow filter stays."""
     from open_sstv.core.modes import MODE_TABLE, Mode
 
-    def bw(mode: Mode, snr: float) -> float:
+    def bw(mode: Mode, snr: float | None) -> float:
         return demod_bandwidth_for_snr(snr, MODE_TABLE[mode])
 
-    order = [Mode.MARTIN_M2, Mode.MARTIN_M1, Mode.WRAASE_SC2_180, Mode.SCOTTIE_DX]
-    at_20 = [bw(m, 20.0) for m in order]
-    assert at_20 == sorted(at_20, reverse=True) and at_20[0] > at_20[-1]
-    assert bw(Mode.MARTIN_M2, 15.0) > demod_bandwidth_for_snr(15.0)
-    for m in order:
-        assert bw(m, 0.0) == 500.0
-    for m in (Mode.PD_120, Mode.ROBOT_36):
-        for snr in (0.0, 10.0, 20.0, 30.0):
+    floors = [bw(m, 8.0) for m in (Mode.MARTIN_M2, Mode.MARTIN_M1, Mode.SCOTTIE_DX)]
+    assert floors == sorted(floors, reverse=True)
+    assert 740.0 <= floors[0] <= 780.0 and floors[-1] < 600.0
+    for m in (Mode.ROBOT_36, Mode.PD_120, Mode.PD_290):
+        assert 740.0 <= bw(m, 11.0) <= 780.0
+    assert bw(Mode.MARTIN_M2, 11.0) > demod_bandwidth_for_snr(11.0)
+    for m in (Mode.MARTIN_M2, Mode.ROBOT_36):
+        assert bw(m, 0.0) == bw(m, 3.0) == demod_bandwidth_for_snr(0.0)
+        assert demod_bandwidth_for_snr(0.0) < bw(m, 5.0) < bw(m, 8.0)
+    assert bw(Mode.MARTIN_M2, None) >= DEMOD_BW_DEFAULT_HZ
+    for m in (Mode.MARTIN_M2, Mode.ROBOT_36, Mode.PD_120):
+        for snr in (20.0, 30.0):
             assert bw(m, snr) == demod_bandwidth_for_snr(snr)
-    assert bw(Mode.MARTIN_M2, float("nan")) == DEMOD_BW_DEFAULT_HZ
 
 
-def test_demod_bandwidth_keeps_fast_rgb_edges() -> None:
-    """Martin M2 carrying sharp graphics at 15 dB SNR: the cutoff for its
-    pixel time scores clearly better than the general table, which smears
-    each edge over two or three pixels (on air it lost to the old
-    Hilbert demodulator)."""
+@pytest.mark.parametrize("mode_name", ["martin_m2", "scottie_s1", "robot_36", "pd_120"])
+def test_demod_bandwidth_as_sharp_as_hilbert(mode_name: str) -> None:
+    """On a clean card of sharp vertical bars, the cutoff chosen from 8 dB
+    SNR up blurs no more than the old bandpass + Hilbert demodulator:
+    sharp and grainy keeps callsigns and text readable."""
     from PIL import Image, ImageDraw
 
     from open_sstv.core import decoder as dec
+    from open_sstv.core.dsp_utils import sstv_bandpass
     from open_sstv.core.encoder import encode
     from open_sstv.core.modes import MODE_TABLE, Mode
     from open_sstv.core.sync import first_sync_offset_samples
 
     fs = 48_000
-    spec = MODE_TABLE[Mode.MARTIN_M2]
-    img = Image.new("RGB", (spec.width, spec.height), "black")
+    mode = Mode(mode_name)
+    spec = MODE_TABLE[mode]
+    img = Image.new("RGB", (spec.width, spec.display_height), "black")
     draw = ImageDraw.Draw(img)
     for x in range(0, spec.width, 8):
-        draw.rectangle([x, 0, x + 3, spec.height], fill=(255, 220, 0))
-    audio = encode(img, Mode.MARTIN_M2, sample_rate=fs).astype(np.float64) / 32768.0
-    power = float(np.mean(audio**2))
-    noise = np.random.default_rng(5).normal(
-        0.0, math.sqrt(power / 10 ** (15.0 / 10) * (fs / 2) / 2500), audio.size
-    )
-    noisy = audio + noise
+        draw.rectangle([x, 0, x + 3, spec.display_height], fill=(255, 220, 0))
+    audio = encode(img, mode, sample_rate=fs).astype(np.float64) / 32768.0
     first = 0.910 * fs + first_sync_offset_samples(spec, fs)
     period = spec.line_time_ms / 1000.0 * fs
     grid = [int(round(first + k * period)) for k in range(spec.height)]
     ref = np.asarray(img, dtype=np.float64)
 
-    def err(bandwidth: float) -> float:
-        inst = baseband_frequency(noisy, fs, bandwidth_hz=bandwidth)
-        out = np.asarray(dec._PIXEL_DECODERS[Mode.MARTIN_M2](inst, fs, spec, grid))
-        return float(np.mean((out.astype(np.float64) - ref) ** 2))
+    def mse(inst: np.ndarray) -> float:
+        out = np.asarray(dec._PIXEL_DECODERS[mode](inst, fs, spec, grid))
+        return float(np.mean((out.astype(np.float64) - ref[: out.shape[0]]) ** 2))
 
-    tuned = err(demod_bandwidth_for_snr(15.0, spec))
-    general = err(demod_bandwidth_for_snr(15.0))
-    assert 10 * math.log10(general / tuned) > 1.0
+    hilbert = mse(instantaneous_frequency(sstv_bandpass(audio, fs), fs))
+    for snr in (8.0, 12.0):
+        chosen = mse(baseband_frequency(audio, fs, bandwidth_hz=demod_bandwidth_for_snr(snr, spec)))
+        assert 10 * math.log10(hilbert / chosen) > -0.3

@@ -195,23 +195,26 @@ phase step between neighbouring samples.
 
 The cutoff *B* trades noise against edge sharpness.
 ``demod.demod_bandwidth_for_snr(snr_db, spec)`` interpolates between
-measured cutoffs. For YCbCr modes (PD and Robot 36) or with no mode
-specified, the general table gives ±500 Hz up to 8 dB SNR, ±950 Hz at
-20 dB, and ±1400 Hz at 35 dB and above. RGB modes (Martin, Scottie,
-Wraase, and Pasokon) scan each colour at full resolution. A second
-table gives *B* as a function of SNR and luma pixel time,
-(line time − sync duration) / (3 × width). Above about 5 dB, shorter
-pixels need a wider cutoff. A narrow filter can spread one Martin M2
-pixel across two or three pixels. At 20 dB the cutoffs are about
-±1300 Hz for Martin M2 and Scottie S2 (0.23–0.28 ms), ±1100 Hz for
-Martin M1 and Scottie S1 (0.44–0.46 ms), ±800 Hz for Wraase SC2-180
-(0.73 ms), and ±600 Hz for Scottie DX (1.08 ms). At 0 dB all RGB modes
-use ±500 Hz. For the RGB measurements, a photo and a test card with
-sharp edges and text were decoded on the exact line grid and scored
-against the originals. On the test card the RGB table scored up to
-about 3 dB better than the general table at 15–25 dB. In every RGB mode
-tested from 0 to 25 dB SNR, no score fell more than 0.2 dB below that of
-the old bandpass and Hilbert demodulator.
+measured cutoffs: ±500 Hz up to 8 dB SNR, ±950 Hz at 20 dB, and
+±1400 Hz at 35 dB and above. With the mode known, *B* never drops below
+the cutoff that is exactly as sharp as the old bandpass and Hilbert
+demodulator, so callsigns and other text stay as readable as they were.
+That floor depends on the mode's luma (or, for RGB modes, colour) pixel
+time: about ±740–776 Hz for Martin, Scottie M1/M2/S1/S2, Robot 36 and
+every PD mode, ±700 Hz for Wraase SC2-180, and ±530 Hz for Scottie DX.
+Each was found by decoding a clean test card of sharp bars and matching
+the old demodulator's error. Narrower is less noisy but softer: on two
+on-air copies of one Martin M2 image at 11 dB, the picture-to-noise
+ratio was 11.8 dB at ±580 Hz, 10.2 dB with the old demodulator, and
+10.1 dB at the floor. Sharp and grainy reads better than smooth and
+soft, so from 8 dB to about 15 dB the floor decides. Below 8 dB it
+ramps out, reaching the plain narrow cutoff (±500 Hz) at 3 dB: there no
+text is readable either way, but the narrow filter still shows the
+picture where the floor gives confetti (an on-air Martin M2 at −1.7 dB;
+Robot 36 at 0 dB, mean luma error 29 against 44). A wider, bench-tuned table
+for RGB modes was dropped: it scored well on synthetic signals but was
+1.3 dB worse than the old demodulator on air, where the image was
+noisier than the VIS header's SNR suggested.
 
 The VIS header supplies the SNR: ``vis._leader_snr_db``
 takes the leader's main-lobe energy over the median noise level
@@ -222,11 +225,17 @@ samples for an estimate. Without an estimate the cutoff is ±700 Hz.
 The 1200 Hz sync tone falls outside narrow cutoffs, which is why sync
 is not found from this track.
 
-Compared with demodulating the bandpassed audio with a Hilbert
-transform, decoded images (exact line timing, scored against the source
-image) gain 3.5–4.5 dB PSNR at 0–5 dB SNR, about 2 dB at 10 dB, and
-up to 7 dB on strong signals (Wraase SC2 is unchanged), where the old
-bandpass edge 200 Hz above white smeared sharp transitions. The live decoder demodulates each line's
+The pixel filter is centred on the image tones (1500–2300 Hz) instead
+of the fixed 1000–2500 Hz bandpass, and its width follows the SNR measured
+on the VIS header (wider for strong signals). From 8 dB up each mode has
+a minimum width that is exactly as sharp as the old demodulator, so the
+filter is never softer than before; below that it narrows further.
+Compared with the old demodulator (exact line timing, scored against the
+source image, SNR in 2500 Hz), photos gain about 3.5 dB PSNR at 0–5 dB
+SNR and 1.5 dB at 10–15 dB, images with sharp edges and text gain about
+1–1.5 dB at 0–5 dB and are about equal at 10–15 dB, and strong signals
+(20–25 dB) gain about 1.5–3 dB on both. No mode, SNR or image tried
+scored more than 0.3 dB below the old demodulator. The live decoder demodulates each line's
 window the same way with the cutoff fixed when the header was decoded.
 
 ## Line timing

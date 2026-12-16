@@ -980,4 +980,6 @@ def test_decode_wav_without_vis_uses_line_sync() -> None:
     result = decode_wav(_hf_noise(headless, 10.0), fs)
     assert result is not None
     assert result.mode == Mode.ROBOT_36
-    assert _mean_abs_luma_error(result.image, original) < 15.0
+    # ~17 on this smooth gradient: at 10 dB the pixel filter keeps the old
+    # demodulator's sharpness (for text), which lets more noise through.
+    assert _mean_abs_luma_error(result.image, original) < 20.0

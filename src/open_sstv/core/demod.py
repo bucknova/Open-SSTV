@@ -89,28 +89,39 @@ SSTV_CENTER_HZ: float = (SSTV_BLACK_HZ + SSTV_WHITE_HZ) / 2.0
 _DEMOD_BW_SNR_DB: tuple[float, ...] = (8.0, 14.0, 17.0, 20.0, 25.0, 30.0, 35.0)
 _DEMOD_BW_HZ: tuple[float, ...] = (500.0, 650.0, 800.0, 950.0, 1100.0, 1250.0, 1400.0)
 
-#: RGB modes (Martin, Scottie, Wraase, Pasokon: one full-resolution scan
-#: per colour) want a wider cutoff than the table above once the signal
-#: is above ~5 dB, and the faster the pixels the wider: a narrow filter
-#: smears a 0.23 ms Martin M2 pixel over two or three. Best cutoff (Hz)
-#: by SNR (rows, ``_DEMOD_BW_SNR_DB_RGB``) and luma pixel time (columns,
-#: ``_DEMOD_BW_PIXEL_MS_RGB``), measured on Martin M2 / Scottie S2,
-#: Martin M1 / Scottie S1, Wraase SC2-180 and Scottie DX with a photo and
-#: a test card (sharp edges and text), each scored against its source
-#: with exact line timing. Interpolated in both, clamped at the edges.
-#: Within 0.2 dB of the old Hilbert demodulator or better for every RGB
-#: mode tried (Pasokon P3 too) from 0 to 25 dB. The YCbCr modes (PD,
-#: Robot 36) sat within 0.1 dB of the table above at every SNR.
-_DEMOD_BW_SNR_DB_RGB: tuple[float, ...] = (0.0, 5.0, 10.0, 15.0, 20.0, 25.0)
-_DEMOD_BW_PIXEL_MS_RGB: tuple[float, ...] = (0.25, 0.45, 0.73, 1.08)
-_DEMOD_BW_HZ_RGB: tuple[tuple[float, ...], ...] = (
-    (500.0, 500.0, 500.0, 500.0),
-    (600.0, 600.0, 600.0, 500.0),
-    (800.0, 700.0, 700.0, 600.0),
-    (1100.0, 950.0, 700.0, 600.0),
-    (1300.0, 1100.0, 800.0, 600.0),
-    (1800.0, 1300.0, 800.0, 600.0),
-)
+#: With a mode known, the cutoff never drops below the one that is as
+#: sharp as the old bandpass + Hilbert demodulator, so text stays as
+#: legible as it was: sharp and grainy beats smooth and soft for reading
+#: callsigns. These are the cutoffs that blur a clean test card exactly
+#: as much as it did, by luma pixel time (``_SHARP_PIXEL_MS``,
+#: interpolated, clamped): 740–776 Hz for Martin, Scottie M1/M2/S1/S2,
+#: Robot 36 and every PD mode, 700 Hz for Wraase SC2-180, 530 Hz for
+#: Scottie DX. Lowest noise is narrower: on two on-air copies of one
+#: Martin M2 image at 11 dB the picture-to-noise ratio was 11.8 dB at
+#: 580 Hz, 10.2 dB with the old demodulator and 10.1 dB at this floor.
+#: Above the floor the cutoff follows the table above.
+#:
+#: On very weak signals no text is readable either way, but the narrow
+#: filter still shows the picture where the floor gives confetti (an
+#: on-air Martin M2 at −1.7 dB; Robot 36 at 0 dB, mean luma error 29
+#: against 44). So the floor ramps in with SNR: none up to
+#: ``_SHARP_FROM_DB``, all of it from ``_SHARP_FULL_DB``.
+_SHARP_PIXEL_MS: tuple[float, ...] = (0.19, 0.28, 0.45, 0.73, 1.08)
+_SHARP_FLOOR_HZ: tuple[float, ...] = (776.0, 765.0, 740.0, 700.0, 530.0)
+_SHARP_FROM_DB: float = 3.0
+_SHARP_FULL_DB: float = 8.0
+
+
+def _luma_pixel_ms(spec: ModeSpec) -> float:
+    """Duration of one luma (or, for RGB, one colour) pixel in ``spec``."""
+    n = len(spec.color_layout)
+    if n == 3:  # Martin, Scottie, Wraase, Pasokon: three colour scans
+        return (spec.line_time_ms - spec.sync_pulse_ms) / (3 * spec.width)
+    active = spec.line_time_ms - spec.sync_pulse_ms - spec.sync_porch_ms
+    if n == 4:  # PD: Y0, Cr, Cb, Y1 of equal length
+        return active / (4 * spec.width)
+    return active * 0.64 / spec.width  # Robot 36: Y takes ~64 % of the line
+
 
 #: Cutoff used when no SNR estimate is available. Within ~1 dB of the
 #: best choice from 0 to 20 dB SNR and about level with the old
@@ -179,20 +190,23 @@ def demod_bandwidth_for_snr(snr_db: float | None, spec: ModeSpec | None = None) 
     """Lowpass cutoff for ``baseband_frequency`` at ``snr_db``.
 
     ``snr_db`` is in a 2500 Hz reference bandwidth, as
-    ``vis.VisResult.snr_db`` reports it. ``None`` or NaN (not measured)
-    gives ``DEMOD_BW_DEFAULT_HZ``. With ``spec``, an RGB mode gets the
-    cutoff for its pixel time (``_DEMOD_BW_HZ_RGB``); other modes, or no
-    ``spec``, the general table.
+    ``vis.VisResult.snr_db`` reports it; ``None`` or NaN (not measured)
+    stands for ``DEMOD_BW_DEFAULT_HZ``. With ``spec`` the cutoff is at
+    least the old demodulator's sharpness for the mode's pixel time
+    (``_SHARP_FLOOR_HZ``), so text stays legible, except on very weak
+    signals where that floor ramps out (``_SHARP_FROM_DB`` to
+    ``_SHARP_FULL_DB``).
     """
-    if snr_db is None or not np.isfinite(snr_db):
-        return DEMOD_BW_DEFAULT_HZ
-    if spec is not None and len(spec.color_layout) == 3:
-        pixel_ms = (spec.line_time_ms - spec.sync_pulse_ms) / (3 * spec.width)
-        by_snr = [
-            float(np.interp(pixel_ms, _DEMOD_BW_PIXEL_MS_RGB, row)) for row in _DEMOD_BW_HZ_RGB
-        ]
-        return float(np.interp(snr_db, _DEMOD_BW_SNR_DB_RGB, by_snr))
-    return float(np.interp(snr_db, _DEMOD_BW_SNR_DB, _DEMOD_BW_HZ))
+    snr = float(snr_db) if snr_db is not None and np.isfinite(snr_db) else None
+    general = (
+        DEMOD_BW_DEFAULT_HZ if snr is None else float(np.interp(snr, _DEMOD_BW_SNR_DB, _DEMOD_BW_HZ))
+    )
+    if spec is None:
+        return general
+    floor = float(np.interp(_luma_pixel_ms(spec), _SHARP_PIXEL_MS, _SHARP_FLOOR_HZ))
+    if snr is not None:
+        floor = float(np.interp(snr, (_SHARP_FROM_DB, _SHARP_FULL_DB), (_DEMOD_BW_HZ[0], floor)))
+    return max(general, floor)
 
 
 def baseband_frequency(
