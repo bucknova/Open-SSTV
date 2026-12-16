@@ -497,13 +497,13 @@ def test_set_incremental_decode_round_trip(qapp) -> None:
     assert d2._incremental_decode is True
 
 
-# === Robot 36 slant-correction skip (H-03) ===
+# === Robot 36 final re-decode ===
 
 
-def test_final_slant_skips_robot36_keeps_progressive(qapp) -> None:
-    """With final_slant_correction=True and mode=ROBOT_36, decode_wav must
-    NOT be called — the incremental and batch Robot 36 paths use different
-    color pipelines and mixing them would silently degrade image quality.
+def test_final_slant_redecodes_robot36(qapp) -> None:
+    """Robot 36 gets the final re-decode like every other mode: the
+    whole-image line fit (``sync_tracker``) covers it, and the live and
+    batch paths share one colour pipeline (``core.robot36_dsp``).
     """
     worker = RxWorker(sample_rate=48_000, flush_samples=1, final_slant_correction=True)
     prog_image = Image.new("RGB", (320, 240), color=(10, 20, 30))
@@ -519,13 +519,19 @@ def test_final_slant_skips_robot36_keeps_progressive(qapp) -> None:
 
     log = _record_signals(worker)
 
-    with patch("open_sstv.ui.workers.decode_wav") as mock_dw:
+    final_image = Image.new("RGB", (320, 240), color=(200, 100, 50))
+    decode_result = MagicMock()
+    decode_result.mode = Mode.ROBOT_36
+    decode_result.image = final_image
+    with patch(
+        "open_sstv.ui.workers.decode_wav", return_value=decode_result
+    ) as mock_dw:
         worker.feed_chunk(np.zeros(10, dtype=np.float32))
 
-    mock_dw.assert_not_called()
+    mock_dw.assert_called_once_with(raw_audio, 48_000)
     assert len(log["image_complete"]) == 1
     img, mode, code = log["image_complete"][0]
-    assert img is prog_image
+    assert img is final_image
     assert mode == Mode.ROBOT_36
 
 
