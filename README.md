@@ -10,8 +10,8 @@ SunSDR2 / AetherSDR / Lyra) rig control.
 **Status: Beta (v0.6.19) — ready for user testing and feedback.** TX and RX paths work
 end-to-end across all 22 supported modes, with a built-in QSO logbook (v0.4), an image
 gallery (v0.5), and opt-in remote control from a phone or laptop browser (v0.6). Rig
-control via rigctld or direct serial CAT is functional. Weak-signal decode is usable
-down to roughly 0 dB SNR on Robot 36.
+control via rigctld or direct serial CAT is functional. Robot 36 images decode
+down to about −1 dB SNR in a 2500 Hz bandwidth.
 
 Open-SSTV is looking for testers — on-air reports, audio captures of problem decodes,
 and UI feedback all welcome. Please
@@ -137,19 +137,31 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history. &nbsp;|&nbsp;
   available via a Settings toggle as a diagnostic fallback.
 - **Progressive image preview** -- the partial image updates line-by-line during
   reception so you can see it build in real time.
-- **Optional final slant correction** -- when enabled, a single-pass re-decode
-  runs on the completed buffer with a global least-squares timing fit to
-  compensate for TX/RX sound-card clock drift. Off by default: on weak or noisy
-  signals the polyfit has no outlier rejection and can worsen the image. Robot 36
-  is explicitly skipped (different color pipeline between the incremental and
-  batch paths).
+- **Optional final slant correction** -- every decode corrects for sound card
+  clock drift as part of line timing. Enable this option to decode the recorded
+  audio again and refine the timing across the whole image. Both passes reject
+  false sync pulses, even on weak signals. The option covers Robot 36 and is
+  off by default.
 - **Weak-signal mode** -- optional relaxation of the VIS detection thresholds
   (leader presence 35 % → 20 %, start-bit minimum 17 ms → 15 ms) for signals
   audible in the noise that aren't triggering decode. False-positive VIS
   detections are handled gracefully (silent IDLE reset, no user-visible error).
-- **Weak-signal robustness** -- bandpass prefilter, median-filter click rejection,
-  and adaptive rolling-threshold sync detection. Usable decode down to ~0 dB SNR
-  on Robot 36; partial decode at −5 dB.
+- **Weak-signal reception** -- a matched filter locates sync pulses. The
+  decoder fits a line through their positions and rejects noise peaks.
+  The previous threshold on the demodulated frequency became unreliable
+  around 10 dB SNR, causing skew and tearing. Robot 36 produced no image
+  at 1 dB or below. With the new fit, image quality matches a decode with
+  exact line timing down to about −1 dB SNR. VIS detection limits reception
+  at roughly −1 to −2 dB SNR (2500 Hz bandwidth, the usual HF/SSB reference).
+- **Adaptive pixel filtering** -- for live and WAV decoding in every mode,
+  the decoder measures the signal-to-noise ratio (SNR) of the 1900 Hz
+  leader in the VIS header. Pixel demodulation now uses a filter centered
+  on the image tones (1500-2300 Hz) in place of the fixed 1000-2500 Hz
+  filter. The width adjusts automatically, narrow for weak signals and
+  wide for strong signals. Sync detection is unchanged.
+- **Automatic frequency correction (AFC)** -- SSB mistuning shifts all tones
+  by the same amount. The decoder measures the shift on the 1900 Hz leader
+  in the VIS header and corrects offsets up to about ±170 Hz.
 - **RX-during-TX gate** -- the decoder is paused for the duration of every
   transmission, so the radio's own audio loopback never feeds back into the
   receive path. A 50 ms gate-off delay drains trailing RF before decode
@@ -297,12 +309,12 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history. &nbsp;|&nbsp;
 - **Resilient config loading** -- malformed or missing config and template files
   fall back to built-in defaults instead of crashing. Legacy key names
   (e.g. pre-v0.1.24 `experimental_incremental_decode`) are migrated automatically.
-- **RX no-progress watchdog timeout (v0.3.8)** -- configurable via Settings →
-  Receive (5–300 s, default 5 s). Bounds how long a decode can sit without
-  emitting new lines before being aborted; higher values are useful for long
-  QSB fades on weak signals, where `walk_sync_grid`'s sync-bridge can resume
-  once audio returns. Out-of-range values in hand-edited TOML are clamped on
-  load.
+- **RX no-progress watchdog timeout (v0.3.8)** -- set No-progress timeout
+  under Settings → Audio → Receive (5–300 s, default 5 s). Line timing
+  continues through fades (QSB). After about 10 s without sync, the decoder
+  stops producing lines. When the no-progress timeout expires, the watchdog
+  keeps the partial image. Values outside the range in the TOML file are
+  clamped on load.
 - **Callsign** -- saved in settings, pre-populated in the image editor's text
   overlay tool for quick QSO card creation, and used by both CW station ID and
   the TX banner.
@@ -407,7 +419,7 @@ PySSTV ──► encoder facade ──┐
                             │
        UI (Qt 6 / PySide6)──┤
                             │
-       audio input ────────►├─► Decoder (FM demod -> VIS -> sync -> per-mode decode -> slant)
+       audio input ────────►├─► Decoder (bandpass -> VIS + AFC -> sync tracker -> FM demod -> per-mode decode)
                             │       (pure NumPy/SciPy, no UI/IO deps)
        rigctld TCP ────────►│
        direct serial ──────►┤

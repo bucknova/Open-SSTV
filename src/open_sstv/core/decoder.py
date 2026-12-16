@@ -37,12 +37,14 @@ Public API
 Line timing
 -----------
 
-``decode_wav`` finds raw sync candidates after the VIS, then fits a
-least-squares line through them (``slant.slant_corrected_line_starts``)
-to absorb TX/RX clock drift; Robot 36 uses the plain grid walk
-(``sync.walk_sync_grid``) instead (OP2-15). Both are anchored on the
-expected line-0 position from the VIS end, so a missed sync on line 0
-or 1 doesn't shift the image (v0.6.14 audit D-H1).
+Every path runs the sync matched filter and the robust line tracker in
+``core.sync_tracker``: a straight-line fit (which absorbs TX/RX clock
+drift) through per-line matched-filter peaks, Tukey-weighted so noise
+peaks cannot drag it, anchored on the expected line-0 position from the
+VIS end. ``decode_wav`` additionally re-searches every line against the
+final fit. The VIS detector also measures the tuning error on the leader
+(AFC); it is subtracted from the IF track and the sync filter is shifted
+by it.
 """
 from __future__ import annotations
 
@@ -57,7 +59,11 @@ import numpy as np
 from PIL import Image
 
 from open_sstv.core import robot36_dsp
-from open_sstv.core.demod import instantaneous_frequency
+from open_sstv.core.demod import (
+    DEMOD_BW_DEFAULT_HZ,
+    baseband_frequency,
+    demod_bandwidth_for_snr,
+)
 from open_sstv.core.demod import sample_pixels as _sample_pixels
 from open_sstv.core.dsp_utils import sstv_bandpass as _bandpass
 from open_sstv.core.modes import MODE_TABLE, Mode, ModeSpec, mode_from_vis
@@ -67,13 +73,13 @@ from open_sstv.core.robot36_dsp import (
 from open_sstv.core.robot36_dsp import (
     ycbcr_to_rgb as _robot36_ycbcr_to_rgb,
 )
-from open_sstv.core.slant import slant_corrected_line_starts
-from open_sstv.core.sync import (
-    find_sync_candidates,
-    line0_sync_hint,
-    walk_sync_grid,
+from open_sstv.core.sync import line0_sync_hint
+from open_sstv.core.sync_tracker import (
+    score_valid_len,
+    sync_score,
+    track_line_starts,
 )
-from open_sstv.core.vis import detect_vis
+from open_sstv.core.vis import detect_vis_afc
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -136,37 +142,39 @@ def decode_wav(
         return None
     arr = _sanitize_audio(arr)
 
-    # Bandpass-filter to the SSTV signalling band before demodulation.
-    # Without this the Hilbert transform sees noise from DC to Nyquist,
-    # which inflates FM-demod variance and makes the sync detector
-    # collapse around 12 dB SNR. Zero-phase (``sosfiltfilt``) is
+    # Bandpass-filter to the SSTV signalling band for VIS detection and
+    # line timing (the pixel demodulator does its own, narrower filtering
+    # of the raw audio). Without it the VIS detector's Hilbert transform
+    # sees noise from DC to Nyquist. Zero-phase (``sosfiltfilt``) is
     # mandatory — any group delay would shift sync positions and corrupt
     # the per-line pixel slicing downstream. See ``dsp_utils`` for the
-    # edge choices and the empirical measurements.
+    # edge choices.
     filtered = _bandpass(arr, fs)
 
-    vis_result = detect_vis(filtered, fs)
-    if vis_result is None:
+    vis = detect_vis_afc(filtered, fs)
+    if vis is None:
         return None
-    vis_code, vis_end = vis_result
+    vis_code, vis_end, offset = vis.code, vis.end, vis.offset_hz
 
     mode = mode_from_vis(vis_code)
     if mode is None:
         return None
 
     spec = MODE_TABLE[mode]
-    inst = instantaneous_frequency(filtered, fs)
-    line_starts = _line_grid(mode, spec, inst, fs, vis_end, slant=True)
+    # AFC: re-centre the bandpass (used for sync) on the mistuned signal;
+    # the pixel demodulator removes the tuning error measured on the VIS
+    # leader, so every pixel sampler sees on-frequency tones. Its filter
+    # width follows the leader's SNR.
+    if offset:
+        filtered = _bandpass(arr, fs, offset)
+    inst = baseband_frequency(
+        arr, fs, bandwidth_hz=demod_bandwidth_for_snr(vis.snr_db), offset_hz=offset
+    )
+    line_starts = _line_grid(spec, filtered, fs, vis_end, offset, refine=True)
+    # Truncated buffer: the tracker stops at the last line whose sync
+    # search window fits in the audio, so a short buffer yields a short
+    # grid — reject it rather than hand back a half-black image.
     if len(line_starts) < spec.height:
-        return None
-    # Reject truncated buffers: slant projection happily extrapolates
-    # past the end of ``inst`` and ``_sample_pixels`` silently fills
-    # out-of-range pixels with neutral values, which would hand callers a
-    # half-black image instead of a clean decode failure. The check
-    # is on the last projected line *start*, not end, because for
-    # Scottie (``sync_position=BEFORE_RED``) the anchor lands mid-line
-    # and the ``line_samples`` after it extends past the encoded end.
-    if line_starts[-1] >= inst.size:
         return None
     decoder = _PIXEL_DECODERS.get(mode)
     if decoder is None:
@@ -178,40 +186,37 @@ def decode_wav(
 
 
 def _line_grid(
-    mode: Mode,
     spec: ModeSpec,
-    inst: NDArray,
+    filtered: NDArray,
     fs: int,
     vis_end: int,
+    offset_hz: float,
     *,
-    slant: bool,
+    refine: bool,
 ) -> list[int]:
-    """Sync candidates after ``vis_end`` → per-line start positions.
+    """Per-line sync positions from the bandpassed audio after ``vis_end``.
 
-    ``slant=True`` fits a least-squares line through the candidates
-    (one-shot decodes); ``slant=False`` walks the grid, whose positions
-    for already-confirmed lines never move as more audio arrives
-    (progressive decodes — see ``_partial_decode``). Robot 36 always
-    walks (OP2-15: its batch result must match the live decoder, which
-    never slant-fits). Both are anchored on the line-0 position implied
-    by the VIS end, so a missed line-0/1 sync is extrapolated back rather
-    than shifting the whole image up (v0.6.14 audit D-H1).
+    Runs the sync matched filter and the robust line tracker
+    (``core.sync_tracker``) anchored on the line-0 position implied by the
+    VIS end. ``refine=True`` re-searches every line against the final fit
+    (one-shot decodes); ``refine=False`` returns the positions the tracker
+    committed as it went — the same ones the live decoder uses, so rows
+    already decoded never move as audio arrives (progressive decodes).
     """
     line_samples = spec.line_time_ms / 1000.0 * fs
-    candidates = find_sync_candidates(
-        inst,
-        fs,
-        spec.sync_pulse_ms,
-        line_period_samples=line_samples,
-        start_idx=vis_end,
+    score = sync_score(
+        filtered, fs, spec.sync_pulse_ms, spec.sync_porch_ms, offset_hz
     )
-    hint = line0_sync_hint(spec, fs, vis_end)
-    if slant and mode != Mode.ROBOT_36:
-        return slant_corrected_line_starts(
-            candidates, line_samples, spec.height, first_slot_hint=hint
-        )
-    return walk_sync_grid(
-        candidates, line_samples, spec.height, first_slot_hint=hint
+    return track_line_starts(
+        score,
+        fs,
+        line_samples,
+        spec.height,
+        line0_sync_hint(spec, fs, vis_end),
+        refine=refine,
+        valid_len=score_valid_len(
+            filtered.size, fs, spec.sync_pulse_ms, spec.sync_porch_ms
+        ),
     )
 
 
@@ -625,11 +630,12 @@ assert not _missing_decoder, (
 def _trim_to_buffer(line_starts: list[int], buf_size: int) -> list[int]:
     """Keep only line starts that fall within the audio buffer.
 
-    ``slant_corrected_line_starts`` happily projects positions beyond the
-    end of the frequency track. For progressive decode we need to discard
-    those so the pixel decoders only touch samples that exist (out-of-range
-    pixel windows in ``_sample_pixels`` already return zeros, but counting
-    them as "decoded lines" would over-report progress).
+    A sync can be found near the end of the buffer before its line's
+    pixels have arrived. For progressive decode we discard positions past
+    the buffer so the pixel decoders only touch samples that exist
+    (out-of-range pixel windows in ``_sample_pixels`` already return
+    zeros, but counting them as "decoded lines" would over-report
+    progress).
     """
     return [ls for ls in line_starts if 0 <= ls < buf_size]
 
@@ -637,40 +643,48 @@ def _trim_to_buffer(line_starts: list[int], buf_size: int) -> list[int]:
 def _partial_decode(
     mode: Mode,
     spec: ModeSpec,
-    inst: NDArray,
+    filtered: NDArray,
     fs: int,
     vis_end: int,
+    offset_hz: float = 0.0,
     *,
+    audio: NDArray | None = None,
+    demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ,
     cancel: threading.Event | None = None,
 ) -> tuple[Image.Image, int, int] | None:
-    """Decode as many lines as currently available from a frequency track.
+    """Decode as many lines as currently available.
+
+    ``filtered`` is the bandpassed audio the line grid is found in;
+    ``audio`` is the same audio unfiltered, for the pixel demodulator
+    (``filtered`` is used when it is not given), and ``demod_bw_hz`` that
+    demodulator's filter width.
 
     Returns ``(image, lines_decoded, lines_total)`` or ``None`` if no
     sync candidates are usable yet or if ``cancel`` is set. The image is
     always full-size (``spec.width × spec.height``) with black rows for
     undecoded lines.
 
-    **Progressive decode must NOT apply slant correction here.** Slant
-    correction (``slant_corrected_line_starts``) fits a least-squares line
-    through all currently-detected sync positions.  As more candidates
-    arrive in later flushes the fit changes, which shifts the projected
-    positions of already-decoded lines — the top rows appear clean, then
-    "break" a few seconds later when the slant parameters update (D-3).
-
-    Instead we use ``walk_sync_grid``, whose anchor-and-walk algorithm
-    produces identical positions for already-confirmed lines regardless of
-    how many additional candidates arrive later.  Slant correction is
-    applied by the final one-shot re-decode in ``RxWorker._dispatch``
-    (via ``decode_wav``), so the saved image still benefits from it.
-    The walk is anchored on the VIS end (``first_slot_hint``), so a
-    missed line-0/1 sync no longer shifts the image (audit D-H1).
+    **Progressive decode must not refine the grid here.** A refined grid
+    is fitted to every line seen so far, so as more audio arrives the fit
+    moves and already-decoded rows would shift — the top rows appear
+    clean, then "break" a few seconds later (D-3). The tracker's
+    committed positions (``refine=False``) depend only on the audio up to
+    each line, so confirmed rows stay put. The final one-shot re-decode
+    in ``RxWorker._dispatch`` (via ``decode_wav``) refines the whole grid
+    for the saved image.
     """
-    line_starts = _line_grid(mode, spec, inst, fs, vis_end, slant=False)
+    line_starts = _line_grid(spec, filtered, fs, vis_end, offset_hz, refine=False)
     if cancel is not None and cancel.is_set():
         return None
-    usable = _trim_to_buffer(line_starts, inst.size)
+    usable = _trim_to_buffer(line_starts, filtered.size)
     if not usable:
         return None
+    inst = baseband_frequency(
+        filtered if audio is None else audio,
+        fs,
+        bandwidth_hz=demod_bw_hz,
+        offset_hz=offset_hz,
+    )
 
     decoder_fn = _PIXEL_DECODERS.get(mode)
     if decoder_fn is None:
@@ -753,7 +767,7 @@ class Decoder:
     The decoder is a two-state machine:
 
     * **IDLE** — hunting for a VIS header. Each ``feed`` runs bandpass +
-      ``detect_vis`` on the rolling window. On success, emits
+      ``detect_vis_afc`` on the rolling window. On success, emits
       ``ImageStarted`` and transitions to DECODING.
     * **DECODING** — VIS is locked, accumulating scan lines.
 
@@ -794,6 +808,9 @@ class Decoder:
         self._mode: Mode | None = None
         self._spec: ModeSpec | None = None
         self._vis_end: int = 0
+        #: Tuning error measured on the VIS leader (AFC), in Hz.
+        self._offset_hz: float = 0.0
+        self._demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ
         self._last_lines: int = 0
         # Retained after a complete decode for a high-quality re-decode pass.
         self._last_complete_buffer: np.ndarray | None = None
@@ -879,7 +896,7 @@ class Decoder:
 
         Thread-safe: the event can be set from the GUI thread while ``feed``
         is executing on the worker thread.  When the event is set the decoder
-        aborts at the next checkpoint (after bandpass, after Hilbert transform,
+        aborts at the next checkpoint (after bandpass, after demodulation,
         after sync detection, or between pixel-decoder rows) and returns an
         empty event list.  Pass ``None`` to detach the event.
         """
@@ -925,7 +942,9 @@ class Decoder:
     def _feed_idle(self, joined: NDArray) -> list[DecoderEvent]:
         """Hunt for a VIS header in the buffered audio."""
         filtered = _bandpass(joined, self._fs)
-        vis_result = detect_vis(filtered, self._fs, weak_signal=self._weak_signal)
+        vis_result = detect_vis_afc(
+            filtered, self._fs, weak_signal=self._weak_signal
+        )
         if vis_result is None:
             # No VIS found yet. Trim the buffer to a rolling window so
             # that long listening sessions don't exhaust memory. The full
@@ -935,7 +954,7 @@ class Decoder:
                 self._set_buffer(joined[-max_samples:])
             return []
 
-        vis_code, vis_end = vis_result
+        vis_code, vis_end = vis_result.code, vis_result.end
         mode = mode_from_vis(vis_code)
         if mode is None:
             # Unknown VIS code is a noise false-positive — VIS 0x00 (all
@@ -964,6 +983,8 @@ class Decoder:
         self._mode = mode
         self._spec = spec
         self._vis_end = vis_end
+        self._offset_hz = vis_result.offset_hz
+        self._demod_bw_hz = demod_bandwidth_for_snr(vis_result.snr_db)
         self._last_lines = 0
 
         # Keep the full buffer including the VIS header so that the
@@ -989,7 +1010,12 @@ class Decoder:
                 make_incremental_decoder,
             )
             inc = make_incremental_decoder(
-                spec, self._fs, vis_end_abs=vis_end, start_abs=0,
+                spec,
+                self._fs,
+                vis_end_abs=vis_end,
+                start_abs=0,
+                offset_hz=self._offset_hz,
+                demod_bw_hz=self._demod_bw_hz,
             )
             assert inc is not None, (
                 f"make_incremental_decoder returned None for known mode "
@@ -1010,8 +1036,11 @@ class Decoder:
         # Batch path: try an immediate partial decode — the buffer may already
         # contain a few scan lines (or even a full image if the caller
         # fed a large chunk).
-        inst = instantaneous_frequency(filtered, self._fs)
-        progress_events = self._decode_progress(inst, mode, spec, vis_code)
+        if self._offset_hz:
+            filtered = _bandpass(joined, self._fs, self._offset_hz)
+        progress_events = self._decode_progress(
+            filtered, joined, mode, spec, vis_code
+        )
         events.extend(progress_events)
         return events
 
@@ -1020,14 +1049,11 @@ class Decoder:
         if self._incremental_decode and self._incremental_dec is not None:
             return self._feed_decoding_incremental(joined)
 
-        filtered = _bandpass(joined, self._fs)
-        if self._is_cancelled():
-            return []
-        inst = instantaneous_frequency(filtered, self._fs)
+        filtered = _bandpass(joined, self._fs, self._offset_hz)
         if self._is_cancelled():
             return []
         return self._decode_progress(
-            inst, self._mode, self._spec, self._vis_code  # type: ignore[arg-type]
+            filtered, joined, self._mode, self._spec, self._vis_code  # type: ignore[arg-type]
         )
 
     def _feed_decoding_incremental(self, new_audio: NDArray) -> list[DecoderEvent]:
@@ -1063,7 +1089,7 @@ class Decoder:
                     vis_code=self._vis_code,
                     # L2: defensive bound — ``max_row`` is set from
                     # ``row_idx + 1`` and ``image_height`` is the
-                    # mode's static height.  walk_sync_grid already
+                    # mode's static height.  The line tracker already
                     # caps ``row_idx < image_height``, so the upper
                     # bound is guaranteed by contract, but pin it
                     # explicitly here so a future per-mode helper
@@ -1092,16 +1118,29 @@ class Decoder:
 
     def _decode_progress(
         self,
-        inst: NDArray,
+        filtered: NDArray,
+        audio: NDArray,
         mode: Mode,
         spec: ModeSpec,
         vis_code: int,
     ) -> list[DecoderEvent]:
-        """Run partial decode and emit progress or completion events."""
+        """Run partial decode and emit progress or completion events.
+
+        ``filtered`` is ``audio`` bandpassed (for the line grid); ``audio``
+        is the raw buffer the pixel demodulator reads.
+        """
         if self._is_cancelled():
             return []
         partial = _partial_decode(
-            mode, spec, inst, self._fs, self._vis_end, cancel=self._cancel
+            mode,
+            spec,
+            filtered,
+            self._fs,
+            self._vis_end,
+            self._offset_hz,
+            audio=audio,
+            demod_bw_hz=self._demod_bw_hz,
+            cancel=self._cancel,
         )
         if partial is None:
             return []
@@ -1165,6 +1204,8 @@ class Decoder:
         self._mode = None
         self._spec = None
         self._vis_end = 0
+        self._offset_hz = 0.0
+        self._demod_bw_hz = DEMOD_BW_DEFAULT_HZ
         self._last_lines = 0
         self._incremental_dec = None
         self._incremental_max_row = 0

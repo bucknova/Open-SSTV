@@ -21,6 +21,7 @@ from open_sstv.core.decoder import (
     DecodedImage,
     Decoder,
     ImageComplete,
+    ImageProgress,
     ImageStarted,
     decode_wav,
 )
@@ -173,10 +174,9 @@ def test_decode_wav_returns_none_for_truncated_image() -> None:
 def test_decode_wav_robot36_clock_drift_round_trip() -> None:
     """Simulate ~2000 ppm RX clock drift (47 900 Hz actual vs. 48 000 Hz
     claimed) by resampling a clean Robot 36 encoding to 47 900 Hz and
-    handing it to ``decode_wav`` as if it were 48 000 Hz. The slant
-    correction in ``core/slant.py`` should recover the real per-line
-    period from the sync candidates and still produce an image within
-    the plan's 5 % luma bound.
+    handing it to ``decode_wav`` as if it were 48 000 Hz. The line
+    tracker (``core/sync_tracker.py``) fits the real per-line period
+    and should still produce an image within the plan's 5 % luma bound.
 
     Without slant correction the cumulative line drift over 240 lines
     is about 45 ms — roughly 15 % of a line period — which pushes the
@@ -449,158 +449,177 @@ def test_detach_cancel_event() -> None:
     assert not decoder._is_cancelled()
 
 
-# === D-3 progressive decode stability (walk_sync_grid) ===
+# === Weak-signal line timing and AFC (core.sync_tracker / detect_vis_afc) ===
 
 
-def test_walk_sync_grid_stable_for_existing_candidates() -> None:
-    """Progressive decode uses walk_sync_grid so already-detected line positions
-    are identical regardless of how many additional candidates arrive later (D-3).
-
-    walk_sync_grid anchors at the first valid pair and walks forward.  Adding
-    more candidates past the current horizon extends the walk but leaves the
-    first N entries unchanged.  This is the key property that prevents the
-    top-of-image "break" that occurred when slant_corrected_line_starts was
-    used in the progressive path: there, every new batch of candidates refitted
-    the least-squares line and shifted all previously-computed positions.
-    """
-    from open_sstv.core.sync import walk_sync_grid
-
-    # Scottie S1 nominal line period at 48 kHz (~428 ms).
-    nominal = 428.22 / 1000.0 * 48_000  # ≈ 20555 samples
-    n_lines = 256
-
-    # Synthetic candidates with ~300 ppm drift: actual period slightly longer.
-    true_period = nominal * 1.003
-    anchor = 50_000
-    candidates = [int(round(anchor + i * true_period)) for i in range(n_lines)]
-
-    # First flush: only 60 lines detected.
-    grid_60 = walk_sync_grid(candidates[:60], nominal, n_lines)
-
-    # Second flush: 180 lines detected (3× more data).
-    grid_180 = walk_sync_grid(candidates[:180], nominal, n_lines)
-
-    # The first 60 entries must be byte-for-byte identical.
-    assert grid_60[:60] == grid_180[:60], (
-        "walk_sync_grid must return identical positions for already-detected lines "
-        "when more candidates are appended (D-3 stability contract)"
-    )
+def _hf_noise(x: np.ndarray, snr_db: float, seed: int = 1) -> np.ndarray:
+    """White noise at ``snr_db`` in a 2500 Hz bandwidth (HF convention —
+    ~10.8 dB harsher than a full-band figure at 48 kHz)."""
+    var = float(np.mean(x**2)) / 10 ** (snr_db / 10) * 24_000 / 2500
+    return x + np.random.default_rng(seed).normal(0.0, np.sqrt(var), x.size)
 
 
-def test_slant_correction_shifts_positions_with_more_data() -> None:
-    """Regression guard: slant_corrected_line_starts DOES change positions as
-    more noisy candidates arrive, confirming the test above is non-trivial.
+def _ssb_shift(x: np.ndarray, offset_hz: float, fs: int = 48_000) -> np.ndarray:
+    from scipy.signal import hilbert  # noqa: PLC0415
 
-    This test documents WHY we use walk_sync_grid in _partial_decode() instead
-    of slant_corrected_line_starts: with noisy, drifted candidates the
-    least-squares fit parameters change as N grows, causing already-projected
-    positions to shift — the D-3 symptom.
-    """
-    import random
-
-    from open_sstv.core.slant import slant_corrected_line_starts
-
-    rng = random.Random(0xC0DE)
-    nominal = 20555.0
-    n_lines = 256
-
-    # Candidates with drift + per-candidate jitter so the regression fit
-    # changes non-trivially between 40 and 200 data points.
-    true_period = nominal * 1.003
-    anchor = 50_000
-    candidates = [
-        int(round(anchor + i * true_period + rng.gauss(0, 8)))
-        for i in range(n_lines)
-    ]
-
-    slant_40 = slant_corrected_line_starts(candidates[:40], nominal, n_lines)
-    slant_200 = slant_corrected_line_starts(candidates[:200], nominal, n_lines)
-
-    # At least some of the first-40 positions must differ between the two fits.
-    assert any(slant_40[i] != slant_200[i] for i in range(40)), (
-        "slant_corrected_line_starts should update projected positions as more "
-        "candidates arrive (verifying the D-3 test above is not vacuously true)"
-    )
+    return np.real(hilbert(x) * np.exp(2j * np.pi * offset_hz * np.arange(x.size) / fs))
 
 
-# === OP2-15: CLI decode_wav skips slant correction for Robot 36 ===
-
-
-def test_decode_wav_robot36_grid_calls_walk_not_slant() -> None:
-    """decode_wav must build the Robot 36 grid with walk_sync_grid rather
-    than slant_corrected_line_starts (OP2-15).
-
-    We verify by patching both grid functions with call counters and
-    running a full Robot 36 decode to get a real candidate set.
-    """
-    from unittest.mock import patch
-
-    from open_sstv.core.slant import slant_corrected_line_starts
-    from open_sstv.core.sync import walk_sync_grid
-
-    slant_calls: list[int] = []
-    walk_calls: list[int] = []
-
-    def _counting_slant(*args, **kwargs):
-        slant_calls.append(1)
-        return slant_corrected_line_starts(*args, **kwargs)
-
-    def _counting_walk(*args, **kwargs):
-        walk_calls.append(1)
-        return walk_sync_grid(*args, **kwargs)
-
-    with (
-        patch("open_sstv.core.decoder.slant_corrected_line_starts", side_effect=_counting_slant),
-        patch("open_sstv.core.decoder.walk_sync_grid", side_effect=_counting_walk),
-    ):
-        import numpy as np
-
-        from open_sstv.core.encoder import encode
-        img = _make_gradient(320, 240)
-        samples = encode(img, Mode.ROBOT_36, sample_rate=48_000)
-        audio = samples.astype(np.float64) / 32768.0
-        result = decode_wav(audio, 48_000)
-
-    assert result is not None
-    assert result.mode == Mode.ROBOT_36
-    assert walk_calls, "walk_sync_grid must be called in the no-slant path"
-    assert not slant_calls, (
-        "slant_corrected_line_starts must NOT be called for Robot 36 (OP2-15)"
-    )
-
-
-def test_decode_wav_robot36_uses_walk_not_slant() -> None:
-    """decode_wav() must not apply global polyfit slant correction for
-    Robot 36 — it passes apply_slant_correct=False to match the GUI path
-    which deliberately skips the polyfit on noisy signals (OP2-15)."""
-    from unittest.mock import patch
-
-    import numpy as np
-
-    from open_sstv.core.encoder import encode
-
+def test_decode_wav_robot36_at_zero_db_snr() -> None:
+    """At 0 dB SNR (2500 Hz) the threshold sync detector found too few
+    syncs and ``decode_wav`` returned None; the sync tracker keeps the
+    whole grid, so the image comes back recognisably. The narrow pixel
+    demodulator brings the error down from ~45 (bandpass + Hilbert) to
+    ~29."""
     fs = 48_000
-    img = _make_gradient(320, 240)
-    samples = encode(img, Mode.ROBOT_36, sample_rate=fs)
-    audio = samples.astype(np.float64) / 32768.0
-
-    slant_calls: list[int] = []
-
-    from open_sstv.core.slant import slant_corrected_line_starts as _orig_slant
-
-    def _counting_slant(*args, **kwargs):
-        slant_calls.append(1)
-        return _orig_slant(*args, **kwargs)
-
-    with patch("open_sstv.core.decoder.slant_corrected_line_starts", side_effect=_counting_slant):
-        result = decode_wav(audio, fs)
-
+    original = _make_gradient(320, 240)
+    clean = _to_float(encode(original, Mode.ROBOT_36, sample_rate=fs))
+    pad = np.zeros(fs // 2)
+    noisy = _hf_noise(np.concatenate([pad, clean, pad]), 0.0)
+    result = decode_wav(noisy, fs)
     assert result is not None
     assert result.mode == Mode.ROBOT_36
-    assert slant_calls == [], (
-        "decode_wav must not call slant_corrected_line_starts for Robot 36 (OP2-15)"
-    )
+    # Noisy, but the gradient is there: well below the ~85 MAE of a
+    # decode that has lost line sync, or of pure noise.
+    assert _mean_abs_luma_error(result.image, original) < 35.0
 
+
+def _weak_martin_m4(snr_db: float) -> tuple[np.ndarray, Image.Image]:
+    fs = 48_000
+    original = _make_gradient(320, MODE_TABLE[Mode.MARTIN_M4].height)
+    clean = _to_float(encode(original, Mode.MARTIN_M4, sample_rate=fs))
+    pad = np.zeros(fs // 2)
+    return _hf_noise(np.concatenate([pad, clean, pad]), snr_db), original
+
+
+def test_decode_wav_narrow_demod_at_three_db_snr() -> None:
+    """At 3 dB SNR the header measures the SNR and the pixel demodulator
+    narrows its filter to match: luma error ~16, against ~27 with the
+    old 1000–2500 Hz bandpass + Hilbert demodulator."""
+    noisy, original = _weak_martin_m4(3.0)
+    result = decode_wav(noisy, 48_000)
+    assert result is not None
+    assert result.mode == Mode.MARTIN_M4
+    assert _mean_abs_luma_error(result.image, original) < 20.0
+
+
+def test_live_decoder_narrow_demod_at_three_db_snr() -> None:
+    """The streaming path picks the same narrow filter."""
+    noisy, original = _weak_martin_m4(3.0)
+    dec = Decoder(48_000)
+    events = []
+    for i in range(0, noisy.size, 4800):
+        events.extend(dec.feed(noisy[i : i + 4800]))
+    done = [e for e in events if isinstance(e, ImageComplete)]
+    assert len(done) == 1
+    assert _mean_abs_luma_error(done[0].image, original) < 20.0
+
+
+@pytest.mark.parametrize("offset", [-140.0, 150.0])
+def test_decode_wav_corrects_mistuning(offset: float) -> None:
+    """±150 Hz of SSB mistuning used to lose the VIS outright (and ±60 Hz
+    already shifted every luma value by ~19 levels). AFC measures the
+    offset on the leader and removes it, so the image matches an
+    on-frequency decode."""
+    fs = 48_000
+    original = _make_gradient(320, 256)
+    audio = _to_float(encode(original, Mode.MARTIN_M4, sample_rate=fs))
+    pad = np.zeros(fs // 4)
+    shifted = _ssb_shift(np.concatenate([pad, audio, pad]), offset)
+    result = decode_wav(shifted, fs)
+    assert result is not None
+    assert result.mode == Mode.MARTIN_M4
+    assert _mean_abs_luma_error(result.image, original) < 12.75
+
+
+def test_live_decoder_corrects_mistuning() -> None:
+    """The streaming path gets the AFC offset too (incremental decoder)."""
+    fs = 48_000
+    original = _make_gradient(320, 256)
+    audio = _to_float(encode(original, Mode.MARTIN_M4, sample_rate=fs))
+    pad = np.zeros(fs // 4)
+    shifted = _ssb_shift(np.concatenate([pad, audio, pad]), 130.0)
+    dec = Decoder(fs)
+    events = []
+    for i in range(0, shifted.size, 4800):
+        events.extend(dec.feed(shifted[i : i + 4800]))
+    done = [e for e in events if isinstance(e, ImageComplete)]
+    assert len(done) == 1
+    assert _mean_abs_luma_error(done[0].image, original) < 12.75
+
+
+def test_live_decoder_flywheels_through_a_fade() -> None:
+    """QSB: 3 s of the signal vanishing into noise mid-image used to stall
+    the live decode (no sync candidates → no progress → watchdog). The
+    tracker bridges the gap on its prediction, so the image completes and
+    rows after the fade are still in the right place."""
+    fs = 48_000
+    original = _make_gradient(320, MODE_TABLE[Mode.MARTIN_M4].height)
+    audio = _to_float(encode(original, Mode.MARTIN_M4, sample_rate=fs))
+    pad = np.zeros(fs // 4)
+    audio = np.concatenate([pad, audio, pad])
+    faded = audio.copy()
+    start = pad.size + int(10.0 * fs)
+    faded[start : start + 3 * fs] = 0.0
+    faded = _hf_noise(faded, 20.0)
+    dec = Decoder(fs)
+    events = []
+    for i in range(0, faded.size, 4800):
+        events.extend(dec.feed(faded[i : i + 4800]))
+    done = [e for e in events if isinstance(e, ImageComplete)]
+    assert len(done) == 1
+    got = np.asarray(done[0].image.convert("L"), dtype=float)
+    ref = np.asarray(original.convert("L"), dtype=float)
+    # Rows decoded after the fade (the last quarter) match the original.
+    assert np.abs(got[-32:] - ref[-32:]).mean() < 12.75
+
+
+def test_live_decoder_stops_when_transmission_ends() -> None:
+    """A transmission that stops halfway must not be flywheeled out to a
+    "complete" image of noise: the tracker reports the signal lost after
+    ~10 s without syncs, rows stop, and the RX watchdog keeps the partial
+    image as before."""
+    fs = 48_000
+    original = _make_gradient(320, 256)
+    audio = _to_float(encode(original, Mode.MARTIN_M2, sample_rate=fs))
+    pad = np.zeros(fs // 4)
+    half = pad.size + audio.size // 2
+    cut = np.concatenate([pad, audio[: audio.size // 2], np.zeros(audio.size)])
+    cut = _hf_noise(cut, 20.0)
+    dec = Decoder(fs)
+    events = []
+    for i in range(0, cut.size, 4800):
+        events.extend(dec.feed(cut[i : i + 4800]))
+    assert not [e for e in events if isinstance(e, ImageComplete)]
+    progress = [e for e in events if isinstance(e, ImageProgress)]
+    assert progress
+    last = progress[-1].lines_decoded
+    line_s = MODE_TABLE[Mode.MARTIN_M2].line_time_ms / 1000
+    rows_at_cut = (half - pad.size) / fs / line_s
+    # Stops within ~12 s of flywheel past the end of the signal.
+    assert rows_at_cut - 2 <= last <= rows_at_cut + 12.0 / line_s + 8
+
+
+def test_robot36_batch_and_live_decodes_agree() -> None:
+    """OP2-15: the saved (batch) and live Robot 36 images must match — they
+    share the line tracker and the slowrx sampler; batch only refines the
+    grid, so on a clean signal they agree to within a level or two."""
+    fs = 48_000
+    original = _make_gradient(320, 240)
+    audio = _to_float(encode(original, Mode.ROBOT_36, sample_rate=fs))
+    pad = np.zeros(fs // 4)
+    audio = np.concatenate([pad, audio, pad])
+    batch = decode_wav(audio, fs)
+    dec = Decoder(fs)
+    events = []
+    for i in range(0, audio.size, 4800):
+        events.extend(dec.feed(audio[i : i + 4800]))
+    live = [e for e in events if isinstance(e, ImageComplete)]
+    assert batch is not None and len(live) == 1
+    diff = np.abs(
+        np.asarray(batch.image, dtype=float) - np.asarray(live[0].image, dtype=float)
+    )
+    assert diff.mean() < 2.0
 
 
 # === PD chroma sampling (batch decoder) ===================================

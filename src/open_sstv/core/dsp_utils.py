@@ -21,10 +21,10 @@ bandpass_sos(low_hz, high_hz, fs, order=4) -> np.ndarray
     ``scipy.signal.sosfiltfilt``. SOS form because direct-form ``ba``
     coefficients are numerically fragile at the narrow bandwidths we use.
 
-sstv_bandpass(x, fs) -> np.ndarray
+sstv_bandpass(x, fs, offset_hz=0.0) -> np.ndarray
     Zero-phase 1000–2500 Hz bandpass applied before FM demodulation by
     both the batch and the incremental decoder (one implementation, so
-    the two can't drift apart).
+    the two can't drift apart); ``offset_hz`` shifts it with AFC.
 """
 from __future__ import annotations
 
@@ -156,8 +156,12 @@ SSTV_BANDPASS_ORDER: int = 4
 SSTV_BANDPASS_MIN_SAMPLES: int = 256
 
 
-def sstv_bandpass(x: NDArray, fs: int) -> NDArray:
+def sstv_bandpass(x: NDArray, fs: int, offset_hz: float = 0.0) -> NDArray:
     """Zero-phase bandpass to the SSTV signalling band.
+
+    ``offset_hz`` shifts both edges by the AFC tuning error, so a mistuned
+    signal sits in the same place in the passband as an on-frequency one
+    (otherwise +150 Hz puts 2300 Hz white on the upper skirt).
 
     Returns the input unchanged if ``fs`` is too low to support the
     chosen band edges (guard against pathological test inputs), or if
@@ -170,7 +174,7 @@ def sstv_bandpass(x: NDArray, fs: int) -> NDArray:
         return x
     try:
         sos = bandpass_sos(
-            SSTV_BANDPASS_LOW_HZ, SSTV_BANDPASS_HIGH_HZ, fs,
+            SSTV_BANDPASS_LOW_HZ + offset_hz, SSTV_BANDPASS_HIGH_HZ + offset_hz, fs,
             order=SSTV_BANDPASS_ORDER,
         )
     except ValueError:

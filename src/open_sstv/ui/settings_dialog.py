@@ -1087,12 +1087,13 @@ class SettingsDialog(QDialog):
         rx_layout.addRow("No-progress timeout:", self._watchdog_spin)
 
         self._final_slant_check = QCheckBox(
-            "Apply slant correction to final image (may worsen weak signals)"
+            "Apply slant correction to final image"
         )
         self._final_slant_check.setToolTip(
-            "When enabled, the completed image is re-decoded with slant correction\n"
-            "after transmission. Helpful for clean signals with timing drift; can\n"
-            "corrupt weak or marginal signals. Off by default."
+            "When enabled, the recorded audio is decoded again after the image\n"
+            "completes, refining every line's timing across the whole image.\n"
+            "False sync pulses are ignored, so it is safe on weak signals.\n"
+            "Off by default."
         )
         self._final_slant_check.setChecked(self._config.apply_final_slant_correction)
         rx_layout.addRow(self._final_slant_check)

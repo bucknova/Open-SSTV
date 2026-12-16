@@ -14,32 +14,33 @@ audio samples (int16 PCM)
 to_mono_float32          (dsp_utils)
         │
         ▼
-analytic_signal          (demod, scipy.signal.hilbert)
-        │
+sstv_bandpass            (dsp_utils: zero-phase 1000–2500 Hz Butterworth;
+        │                 re-centred by the AFC offset once it is known)
         ▼
-instantaneous_frequency  (demod, np.diff(np.unwrap(np.angle(...))) * fs / 2π)
-        │
-        ▼
-detect_vis               (vis: 1900 Hz leader → 1200 Hz start bit
-        │                     → 8 data bits + parity at 1100/1300 Hz
-        │                     → stop bit; result is the mode VIS code)
+detect_vis_afc           (vis: 1900 Hz leader → 1200 Hz start bit
+        │                     → 7 data bits + parity at 1100/1300 Hz
+        │                     → stop bit. Tries the header on frequency,
+        │                     then at ±70 / ±140 Hz; measures the tuning
+        │                     error and SNR on the leader →
+        │                     VisResult.offset_hz, .snr_db)
         ▼
 mode dispatch            (lookup in core.modes.MODE_TABLE)
         │
         ▼
-find_line_starts / incremental sync
-        │                (per-line 1200 Hz pulse + porch; incremental path
-        │                 feeds lines as sync pulses arrive instead of
-        │                 reprocessing the full buffer on every flush)
+line timing              (sync_tracker: sync matched filter + robust line
+        │                 tracker; batch re-searches every line against the
+        │                 final fit, live commits each line as it arrives)
         ▼
-per-mode pixel decode    (incremental_decoder for all modes by default;
-        │                 decoder._decode_robot36 / _decode_martin /
-        │                 _decode_scottie available as legacy batch fallback)
-        ▼
-slant correction         (slant: re-time based on observed line spacing)
+baseband_frequency       (demod: raw audio mixed down from 1900 Hz +
+        │                 offset_hz, zero-phase lowpass whose width
+        │                 follows snr_db, phase step between samples)
         │
         ▼
-DecoderEvent stream      (VISDetected, LineDecoded, ImageComplete)
+per-mode pixel decode    (incremental_decoder for all modes by default;
+        │                 decoder._decode_* for decode_wav and the legacy
+        │                 batch fallback)
+        ▼
+DecoderEvent stream      (ImageStarted, ImageProgress, ImageComplete)
 ```
 
 ## Mode-specific notes
@@ -59,19 +60,85 @@ DecoderEvent stream      (VISDetected, LineDecoded, ImageComplete)
 ### Scottie S1
 - 320 × 256, 256 lines, ~428 ms per line.
 - G then B then R per line, but with the sync pulse **after** the green
-  channel (the only common mode that does this — handle the off-by-one in
-  ``find_line_starts`` carefully).
+  channel (the only common mode that does this — ``sync.line0_sync_hint``
+  places line 0's sync after the green and blue scans).
 - Most popular US mode.
 
-## Slant correction
+## Automatic frequency control (AFC)
 
-A receiver clocked even ~100 ppm wrong produces a slanted image: every line
-is sampled with a small cumulative offset. We measure the deviation between
-observed line-start spacing and the mode-nominal spacing, derive a sample-rate
-correction factor, and either resample the input via
-``scipy.signal.resample_poly`` or warp the output image. Test by deliberately
-resampling a fixture from 48000 Hz to 47900 Hz and asserting the corrected
-image still passes the per-pixel error bound.
+An SSB receiver a little off frequency shifts every tone by the same
+amount. Left alone, ±60 Hz moves every brightness value by ~19 levels and
+±100 Hz loses the VIS header (its detector uses fixed 1100–1300 Hz bands).
+``vis.detect_vis_afc`` tries the header on frequency first, then at ±70
+and ±140 Hz, which covers about ±175 Hz. On a hit it measures the 1900 Hz
+leader's frequency as a periodogram peak (the maximum-likelihood tone
+estimate; a phase-rotation estimate over the passband is pulled toward
+the centre of the bandpassed noise). It then re-slices the data bits by
+tone energy (non-coherent FSK, corrected for the bandpass response and
+re-aligned by up to half a bit), which holds up where thresholding the IF
+track does not. A "leader" whose spectral peak holds less than 15 % of
+the band's energy is rejected: dark image content can pass the run checks
+and read as a header shifted ~+220 Hz, which is also why the trials stop
+at ±140 Hz.
+
+Downstream, the offset re-centres the bandpass, shifts the sync matched
+filter's tones, and moves the pixel demodulator's mixing frequency, so
+pixels are sampled on nominal tones.
+
+## Pixel demodulator
+
+Sync is found in the 1000–2500 Hz bandpassed audio, but the pixels are
+demodulated separately (``demod.baseband_frequency``). The raw audio is
+mixed down by 1900 Hz (the middle of the 1500–2300 Hz image band, plus
+the AFC offset), lowpassed to ±*B* with a 4th-order Butterworth applied
+forward and backward (no delay), and the frequency is read from the
+phase step between neighbouring samples.
+
+The cutoff *B* trades noise against edge sharpness, and the best choice
+moves with SNR but hardly with mode: ±500 Hz below 8 dB, ±950 Hz at
+20 dB, ±1400 Hz from 35 dB (``demod.demod_bandwidth_for_snr``,
+interpolated). The VIS header supplies the SNR: ``vis._leader_snr_db``
+takes the leader's main-lobe energy over the median noise level
+elsewhere in the passband, corrected for the bandpass response, and is
+within about 1 dB from −2 to 40 dB. Without an estimate the cutoff is
+±700 Hz. The 1200 Hz sync tone falls outside narrow cutoffs, which is
+why sync is not found from this track.
+
+Compared with demodulating the bandpassed audio with a Hilbert
+transform, decoded images (exact line timing, scored against the source
+image) gain 3.5–4.5 dB PSNR at 0–5 dB SNR, about 2 dB at 10 dB, and
+up to 7 dB on strong signals (Wraase SC2 is unchanged), where the old
+bandpass edge 200 Hz above white smeared sharp transitions. The live decoder demodulates each line's
+window the same way with the cutoff fixed when the header was decoded.
+
+## Line timing
+
+``core/sync_tracker.py``. Each line's sync is found with a non-coherent
+matched filter: sliding DFTs correlate the analytic signal against
+1200 Hz over exactly the sync length and 1500 Hz over the porch length,
+normalised by the window energy. The score is 1.0 on a clean sync and its
+peak is sharp; the porch term pins the trailing edge, which looks the
+same in every mode whatever the image content before the sync.
+
+Sync positions are modelled as a straight line ``t_k = a + b·k``. The
+slope is the real line period, which absorbs TX/RX sound-card clock drift
+(the old separate "slant correction" step). For each line the tracker
+searches a window around its prediction, takes the matched-filter peak,
+and refits with Tukey-biweight IRLS weighted by peak contrast, so noise
+peaks get no weight. For the first 8 lines the slope is pinned to nominal
+and only the intercept, a weighted median, is fitted. Fades are bridged
+on the prediction. Five agreeing, confident outliers start a new segment
+(a timing step from an audio dropout). When almost no peaks have landed
+on the grid for ~10 s, ``signal_lost`` reports that the transmission has
+ended, and the live decoder stops producing rows so the RX watchdog keeps
+the partial image.
+
+The batch decoder (``decode_wav``) additionally re-searches every line in
+a narrow window around the final fit and refits. Measured against the
+encoder's exact sync times, every mode family lands within 1–3 samples on
+clean audio, and within a few samples down to −1 dB SNR (2500 Hz), with
+±2500 ppm clock drift. ``scripts/weak_signal_bench.py`` reports timing
+error and image quality against SNR (and ``--offset`` for mistuning).
 
 ## Per-pixel error bounds (acceptance criteria)
 

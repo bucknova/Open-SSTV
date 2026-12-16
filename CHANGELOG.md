@@ -9,6 +9,39 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Automatic frequency correction (AFC) compensates for SSB tuning errors.**
+  Signals up to about ±170 Hz off frequency decode as well as signals on
+  frequency. Without AFC, a 60 Hz error in either direction visibly changed
+  colors and brightness, and errors of 100 Hz or more prevented VIS detection.
+
+### Changed
+
+- **Automatic pixel filtering visibly reduces noise in received images.**
+  PSNR relative to the source image improved by about 3.5–4.5 dB at
+  0–5 dB SNR and 2 dB at 10 dB SNR (2500 Hz bandwidth). Strong signals
+  give sharper images, with gains of several dB in Martin and Scottie.
+
+### Fixed
+
+- **Scan lines stay aligned down to about −1 dB SNR.** Images are cleaner
+  at 5–10 dB SNR (2500 Hz bandwidth). At 10 dB, PD 120 images went from
+  severe tearing to clean scans.
+- **VIS detection is more reliable in noise.** The receiver misses fewer
+  headers and misreads fewer mode codes.
+- **Short fades (QSB) no longer cut reception short.** A fade could stall
+  decoding long enough to trigger the default 5 s timeout. Timing now
+  continues through the fade, keeping later lines aligned.
+- **Final slant correction is safe on weak signals and includes Robot 36.**
+  The second pass rejects false sync pulses when refining line timing.
+  It remains off by default.
+
+### Tooling
+
+- **Added `scripts/weak_signal_bench.py`.** It measures decode quality
+  at different SNRs and tuning offsets.
+
 ---
 
 ## [0.6.19] — 2026-11-02

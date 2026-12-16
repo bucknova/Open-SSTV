@@ -29,6 +29,7 @@ from open_sstv.core.vis import (
     VIS_LEADER_HZ,
     VIS_SYNC_HZ,
     detect_vis,
+    detect_vis_afc,
 )
 
 # === helpers ===
@@ -257,3 +258,85 @@ def test_detect_vis_accepts_header_with_only_second_leader_half() -> None:
     audio = _header_without_leader(0x3C, VIS_LEADER_DURATION_S)
     result = detect_vis(audio, 48_000)
     assert result is not None and result[0] == 0x3C
+
+
+# === AFC (detect_vis_afc) ===
+
+
+def _mistuned(audio: np.ndarray, offset_hz: float, fs: int = 48_000) -> np.ndarray:
+    """Single-sideband frequency shift: every tone moves by ``offset_hz``."""
+    from scipy.signal import hilbert  # noqa: PLC0415
+
+    n = np.arange(audio.size)
+    return np.real(hilbert(audio) * np.exp(2j * np.pi * offset_hz * n / fs))
+
+
+def _bandpassed(audio: np.ndarray, fs: int = 48_000) -> np.ndarray:
+    from open_sstv.core.dsp_utils import sstv_bandpass  # noqa: PLC0415
+
+    return sstv_bandpass(audio, fs)
+
+
+def test_detect_vis_afc_on_frequency_matches_detect_vis() -> None:
+    """On frequency, AFC reports zero offset and the same code/end as the
+    plain detector — so on-tune decodes are unchanged by AFC."""
+    audio = _bandpassed(np.concatenate([_synthesize_vis(0x2C), np.zeros(4800)]))
+    plain = detect_vis(audio, 48_000)
+    afc = detect_vis_afc(audio, 48_000)
+    assert plain is not None and afc is not None
+    assert (afc.code, afc.end, afc.offset_hz) == (plain[0], plain[1], 0.0)
+
+
+@pytest.mark.parametrize("offset", [-165.0, -90.0, 45.0, 120.0, 170.0])
+def test_detect_vis_afc_recovers_mistuned_header(offset: float) -> None:
+    """The fixed 1100–1300 Hz bands lose the header somewhere past ±90 Hz
+    of SSB mistuning; AFC decodes it and measures the offset to within
+    1 Hz."""
+    audio = _bandpassed(
+        _mistuned(np.concatenate([_synthesize_vis(0x2C), np.zeros(4800)]), offset)
+    )
+    if abs(offset) >= 120:
+        assert detect_vis(audio, 48_000) is None
+    got = detect_vis_afc(audio, 48_000)
+    assert got is not None
+    assert got.code == 0x2C
+    assert got.offset_hz == pytest.approx(offset, abs=1.0)
+
+
+def test_detect_vis_afc_offset_is_unbiased_in_noise() -> None:
+    """The leader measurement must not drift toward the centre of the
+    bandpassed noise (a wideband phase estimator was ~35 Hz off at 3 dB)."""
+    clean = np.concatenate([_synthesize_vis(0x2C), np.zeros(4800)])
+    rng = np.random.default_rng(11)
+    # 3 dB SNR in a 2500 Hz bandwidth.
+    var = float(np.mean(clean**2)) / 10 ** 0.3 * 24_000 / 2500
+    noisy = _mistuned(clean, 100.0) + rng.normal(0, np.sqrt(var), clean.size)
+    got = detect_vis_afc(_bandpassed(noisy), 48_000)
+    assert got is not None and got.code == 0x2C
+    assert got.offset_hz == pytest.approx(100.0, abs=3.0)
+
+
+def test_detect_vis_afc_returns_none_for_noise() -> None:
+    rng = np.random.default_rng(5)
+    for _ in range(5):
+        noise = rng.normal(0, 0.1, 3 * 48_000)
+        assert detect_vis_afc(_bandpassed(noise), 48_000) is None
+
+
+@pytest.mark.parametrize(("snr_db", "offset"), [(0.0, 0.0), (10.0, 100.0), (25.0, -60.0)])
+def test_detect_vis_afc_measures_leader_snr(snr_db: float, offset: float) -> None:
+    """The header reports its SNR (2500 Hz bandwidth) to within ~1.5 dB,
+    mistuned or not; the decoders size the pixel demodulator from it."""
+    clean = np.concatenate([_synthesize_vis(0x2C), np.zeros(4800)])
+    var = 0.5 / 10 ** (snr_db / 10) * 24_000 / 2500  # unit-amplitude tones
+    rng = np.random.default_rng(21)
+    noisy = _mistuned(clean, offset) + rng.normal(0, np.sqrt(var), clean.size)
+    got = detect_vis_afc(_bandpassed(noisy), 48_000)
+    assert got is not None and got.code == 0x2C
+    assert got.snr_db == pytest.approx(snr_db, abs=1.5)
+
+
+def test_detect_vis_afc_clean_header_reads_high_snr() -> None:
+    audio = _bandpassed(np.concatenate([_synthesize_vis(0x2C), np.zeros(4800)]))
+    got = detect_vis_afc(audio, 48_000)
+    assert got is not None and got.snr_db > 40.0

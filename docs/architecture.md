@@ -13,7 +13,7 @@ PySSTV ──► encoder facade ──┐
                             │
        UI (Qt 6 / PySide6)──┤
                             │
-       audio input ────────►├─► Decoder (FM demod → VIS → sync → per-mode → slant)
+       audio input ────────►├─► Decoder (bandpass → VIS + AFC → sync tracker → narrow FM demod → per-mode)
                             │       (pure NumPy/SciPy, no UI/IO deps)
        rig control ────────►┘
 ```
@@ -22,7 +22,8 @@ PySSTV ──► encoder facade ──┐
 
 All under `src/open_sstv/`:
 
-- `core/` — pure DSP: encode, decode, demod, VIS, sync, slant, CW, banner.
+- `core/` — pure DSP: encode, decode, demod, VIS (with AFC), sync tracker,
+  CW, banner.
   **Forbidden** from importing `ui/`, `audio/`, `radio/`, or `config/`.
   NumPy in, NumPy out. Headless-testable.
 - `audio/` — the only place that touches PortAudio (via `sounddevice`),

@@ -15,11 +15,14 @@ import numpy as np
 import pytest
 
 from open_sstv.core.demod import (
+    DEMOD_BW_DEFAULT_HZ,
     SSTV_BLACK_HZ,
     SSTV_SYNC_HZ,
     SSTV_SYNC_REJECT_HZ,
     SSTV_WHITE_HZ,
     analytic_signal,
+    baseband_frequency,
+    demod_bandwidth_for_snr,
     instantaneous_frequency,
     sample_pixels,
 )
@@ -230,3 +233,65 @@ def test_pipeline_step_change_recovers_both_levels() -> None:
     # Look in the middle of each half, away from the discontinuity.
     assert luma[1:7].mean() < 10
     assert luma[9:15].mean() > 245
+
+
+# === baseband_frequency (narrow pixel demodulator) ===
+
+
+@pytest.mark.parametrize("bandwidth", [500.0, 950.0, 1400.0])
+@pytest.mark.parametrize("freq_hz", [SSTV_BLACK_HZ, 1900.0, SSTV_WHITE_HZ])
+def test_baseband_frequency_recovers_constant_tone(
+    freq_hz: float, bandwidth: float
+) -> None:
+    fs = 48_000
+    inst = baseband_frequency(_tone(freq_hz, 0.2, fs), fs, bandwidth_hz=bandwidth)
+    assert inst.shape == (int(0.2 * fs),)
+    assert np.median(_trim_edges(inst)) == pytest.approx(freq_hz, abs=1.0)
+
+
+def test_baseband_frequency_removes_tuning_offset() -> None:
+    """A tone received 120 Hz high reads on its nominal frequency once the
+    AFC offset is passed in."""
+    fs = 48_000
+    inst = baseband_frequency(_tone(2100.0 + 120.0, 0.2, fs), fs, offset_hz=120.0)
+    assert np.median(_trim_edges(inst)) == pytest.approx(2100.0, abs=1.0)
+
+
+def test_baseband_frequency_is_quieter_than_hilbert_in_noise() -> None:
+    """The point of the narrow filter: on a weak tone the frequency
+    estimate scatters far less than the wideband Hilbert track's."""
+    fs = 48_000
+    tone = _tone(1900.0, 0.5, fs)
+    # 3 dB SNR in a 2500 Hz bandwidth.
+    var = 0.5 / 10**0.3 * (fs / 2) / 2500
+    noisy = tone + np.random.default_rng(3).normal(0, math.sqrt(var), tone.size)
+    from open_sstv.core.dsp_utils import sstv_bandpass  # noqa: PLC0415
+
+    wide = _trim_edges(instantaneous_frequency(sstv_bandpass(noisy, fs), fs))
+    narrow = _trim_edges(baseband_frequency(noisy, fs, bandwidth_hz=500.0))
+    mad = lambda x: float(np.median(np.abs(x - 1900.0)))  # noqa: E731
+    assert mad(narrow) < 0.7 * mad(wide)  # ~0.5 measured
+
+
+def test_baseband_frequency_handles_short_buffers() -> None:
+    assert baseband_frequency(np.zeros(0), 48_000).shape == (0,)
+    assert baseband_frequency(np.zeros(1), 48_000).shape == (1,)
+    assert baseband_frequency(_tone(1900.0, 0.001, 48_000), 48_000).shape == (48,)
+
+
+@pytest.mark.parametrize("bandwidth", [0.0, -5.0, 24_000.0])
+def test_baseband_frequency_rejects_bad_bandwidth(bandwidth: float) -> None:
+    with pytest.raises(ValueError):
+        baseband_frequency(np.zeros(100), 48_000, bandwidth_hz=bandwidth)
+
+
+def test_demod_bandwidth_for_snr_widens_with_snr() -> None:
+    widths = [demod_bandwidth_for_snr(s) for s in (-10, 0, 8, 14, 20, 30, 35, 60)]
+    assert widths == sorted(widths)
+    assert widths[0] == widths[1] == widths[2] == 500.0
+    assert widths[-1] == widths[-2] == 1400.0
+
+
+@pytest.mark.parametrize("snr", [None, float("nan")])
+def test_demod_bandwidth_for_snr_defaults_when_unmeasured(snr: float | None) -> None:
+    assert demod_bandwidth_for_snr(snr) == DEMOD_BW_DEFAULT_HZ

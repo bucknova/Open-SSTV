@@ -145,16 +145,17 @@ def test_incremental_vs_batch_pixel_quality_scottie_s1() -> None:
     """ScottieS1IncrementalDecoder produces a high-quality image on a clean signal.
 
     Compares the incremental decoder against the batch *progressive* path
-    (``Decoder`` with ``incremental_decode=False``), which also
-    uses ``walk_sync_grid``.
+    (``Decoder`` with ``incremental_decode=False``), which runs the same
+    line tracker unrefined.
 
     **Why byte-exact comparison is not expected:**
 
-    Both paths use ``walk_sync_grid`` but with different candidate sources:
-    the batch path collects ALL candidates from the full growing buffer in a
-    single pass; the incremental path collects candidates from rolling windows.
-    Minor differences in the candidate sets cause the walk grids to differ
-    slightly, leading to sub-pixel position offsets at a small number of rows.
+    Both paths run the line tracker but score the sync on different
+    audio spans: the batch path filters the full growing buffer in a
+    single pass; the incremental path filters a window per line. The
+    filter edges differ slightly, which can move a peak by a fraction of
+    a sample and leads to sub-pixel position offsets at a small number of
+    rows.
     These differences manifest as large per-pixel diffs (~150 LSB) at channel
     boundaries (where frequency transitions from scan→porch are sharp) but are
     invisible to the human eye — they affect < 0.5% of pixel channels.
@@ -168,7 +169,7 @@ def test_incremental_vs_batch_pixel_quality_scottie_s1() -> None:
     img = _make_gradient_256()
     audio = _encode_scottie_s1(img, fs)
 
-    # --- Batch progressive decode (walk_sync_grid on full signal) ---
+    # --- Batch progressive decode (line tracker on the full signal) ---
     dec = Decoder(fs, incremental_decode=False)
     batch_events: list = []
     CHUNK = 96_000
@@ -187,14 +188,22 @@ def test_incremental_vs_batch_pixel_quality_scottie_s1() -> None:
     spec: ModeSpec = MODE_TABLE[Mode.SCOTTIE_S1]
 
     from open_sstv.core.decoder import _bandpass
-    from open_sstv.core.vis import detect_vis
+    from open_sstv.core.demod import demod_bandwidth_for_snr
+    from open_sstv.core.vis import detect_vis_afc
 
     filtered = _bandpass(audio, fs)
-    vis_result = detect_vis(filtered, fs)
+    vis_result = detect_vis_afc(filtered, fs)
     assert vis_result is not None
-    _, vis_end = vis_result
 
-    inc = ScottieS1IncrementalDecoder(spec, fs, vis_end_abs=vis_end, start_abs=0)
+    # Same demodulator filter width as the batch path picks from the
+    # header's SNR.
+    inc = ScottieS1IncrementalDecoder(
+        spec,
+        fs,
+        vis_end_abs=vis_result.end,
+        start_abs=0,
+        demod_bw_hz=demod_bandwidth_for_snr(vis_result.snr_db),
+    )
 
     pos = 0
     while pos < len(audio):
@@ -423,10 +432,11 @@ def test_decoder_incremental_routes_line_start_modes(mode: Mode) -> None:
 def test_incremental_pixel_quality_martin(mode: Mode) -> None:
     """Incremental Martin produces visually equivalent output to batch.
 
-    Same tolerance rationale as the Scottie S1 test: walk_sync_grid fed
-    from rolling windows vs. the full signal can pick slightly different
-    candidate sets, so we allow < 1 % of channels to differ by more than
-    5 LSB rather than requiring byte-for-byte equality.
+    Same tolerance rationale as the Scottie S1 test: the line tracker
+    scoring per-line windows vs. the full signal can place a peak a
+    fraction of a sample differently, so we allow < 1 % of channels to
+    differ by more than 5 LSB rather than requiring byte-for-byte
+    equality.
     """
     fs = 48_000
     spec = MODE_TABLE[mode]

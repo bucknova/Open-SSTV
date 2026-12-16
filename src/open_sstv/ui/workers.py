@@ -1998,10 +1998,10 @@ class RxWorker(QObject):
 
         When *enabled* is ``True``, ``_dispatch`` runs ``decode_wav`` on the
         retained raw buffer after a complete image and uses the result if the
-        mode matches.  This applies a global least-squares slant fit that can
-        improve images from rigs with slight clock drift, but degrades images
-        from weak/noisy signals where false-positive sync candidates corrupt
-        the polyfit.  Off by default (progressive decode is used as-is).
+        mode matches.  ``decode_wav`` refines every line's timing against a
+        robust fit over the whole image (``core.sync_tracker``), so early
+        rows get the precision the live path only reaches later in the
+        image.  Off by default (progressive decode is used as-is).
 
         Decorated ``@Slot(bool)`` (OP-09) so MainWindow can dispatch via a
         queued signal connection, keeping the "all config changes run on
@@ -2545,25 +2545,12 @@ class RxWorker(QObject):
                 )
             final_image = event.image
             if self._final_slant_correction:
-                # Opt-in: run a full single-pass re-decode with global
-                # least-squares slant correction.  Helpful for clean signals
-                # with clock drift; harmful for weak/noisy signals where
-                # false-positive syncs corrupt the polyfit.
-                #
-                # Robot 36 is excluded because the re-decode would gain
-                # nothing: decode_wav builds Robot 36's grid with the same
-                # walk (no least-squares slant fit, OP2-15) and the same
-                # slowrx sampler / colour matrix (core.robot36_dsp) as the
-                # live path (v0.6.14 audit nit: this comment used to claim
-                # a different colour pipeline).  Users who need slant
-                # correction for Robot 36 should use a hardware or software
-                # sample-rate lock instead.
-                if event.mode == Mode.ROBOT_36:
-                    _log.debug(
-                        "slant-correction re-decode skipped for Robot 36 "
-                        "(decode_wav does not slant-fit Robot 36)"
-                    )
-                elif self._cancel_event.is_set():
+                # Opt-in: re-decode the whole retained buffer with
+                # ``decode_wav``, which refines the line grid against a
+                # fit over every line of the image (``sync_tracker``)
+                # instead of the per-line commitments the live path had
+                # to make as audio arrived.
+                if self._cancel_event.is_set():
                     # Stop / RX-reset was requested while the worker was
                     # mid-dispatch.  ``decode_wav`` doesn't honour the
                     # cancel event itself, and a Pasokon P7 re-decode

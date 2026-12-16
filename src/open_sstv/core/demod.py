@@ -5,12 +5,15 @@ SSTV is FM-modulated audio: sync at 1200 Hz, color tones spanning 1500 Hz
 (black) to 2300 Hz (white). This module owns the conversion from raw audio
 samples to an instantaneous-frequency track and from frequencies to luma.
 
-The decoder pipeline is::
+The decoders' pixel path is::
 
     samples (float32, mono)
-        ──> analytic_signal          # complex baseband via Hilbert
-        ──> instantaneous_frequency  # one Hz value per sample
+        ──> baseband_frequency       # narrow demod, one Hz value per sample
         ──> sample_pixels            # one 0..255 byte per pixel
+
+``instantaneous_frequency`` (Hilbert transform of bandpassed audio) is the
+wideband track the VIS detector reads; the sync tone lies outside the
+narrow demodulator's band.
 
 Deciding *where* each scan starts is the per-mode decoder's job
 (``core/decoder.py`` / ``core/incremental_decoder.py``); this module hands
@@ -28,6 +31,13 @@ SSTV_SYNC_HZ:
 
 Public API
 ----------
+baseband_frequency(x, fs, *, bandwidth_hz, offset_hz) -> np.ndarray[float64]
+    Pixel demodulator: mix down from 1900 Hz, zero-phase lowpass to
+    ±bandwidth_hz, phase step between samples. Removes the AFC offset.
+
+demod_bandwidth_for_snr(snr_db) -> float
+    The lowpass cutoff that suits a given SNR (2500 Hz bandwidth).
+
 analytic_signal(x) -> np.ndarray[complex]
     Hilbert transform of a real-valued buffer.
 
@@ -60,6 +70,31 @@ SSTV_WHITE_HZ: float = 2300.0
 #: SSTV horizontal sync tone. Used by ``core/sync.py``; defined here so the
 #: full set of magic frequencies lives in one module.
 SSTV_SYNC_HZ: float = 1200.0
+
+#: Centre of the image band, midway between black and white. The narrow
+#: demodulator (``baseband_frequency``) mixes the signal down from here.
+SSTV_CENTER_HZ: float = (SSTV_BLACK_HZ + SSTV_WHITE_HZ) / 2.0
+
+#: Narrow-demodulator lowpass cutoff (Hz either side of ``SSTV_CENTER_HZ``)
+#: as a function of SNR (dB in 2500 Hz). A narrow filter keeps noise out
+#: of the frequency estimate but smears sharp horizontal edges; the best
+#: trade-off moves with SNR and barely with mode. Measured on Martin M1,
+#: Scottie S1, PD 120 and Robot 36 by decoding with the exact line grid
+#: and scoring against the source image (``scripts/weak_signal_bench.py``
+#: has the noise model). Below 8 dB the curve is flat at the floor; the
+#: ceiling keeps mains hum and other low-frequency audio out.
+_DEMOD_BW_SNR_DB: tuple[float, ...] = (8.0, 14.0, 17.0, 20.0, 25.0, 30.0, 35.0)
+_DEMOD_BW_HZ: tuple[float, ...] = (500.0, 650.0, 800.0, 950.0, 1100.0, 1250.0, 1400.0)
+
+#: Cutoff used when no SNR estimate is available. Within ~1 dB of the
+#: best choice from 0 to 20 dB SNR and about level with the old
+#: Hilbert demodulator above that.
+DEMOD_BW_DEFAULT_HZ: float = 700.0
+
+#: Order of the narrow demodulator's Butterworth lowpass (applied forward
+#: and backward, so zero phase). Higher orders gained under 0.4 dB at the
+#: floor and lost as much on strong signals.
+_DEMOD_LOWPASS_ORDER: int = 4
 
 #: Chroma sync-band reject threshold. A chroma sampling window that slips
 #: into the sync/porch region reads well below ``SSTV_BLACK_HZ``; such a
@@ -105,6 +140,68 @@ def instantaneous_frequency(x: NDArray, fs: float) -> NDArray[np.float64]:
     diffs = np.diff(phase) * (fs / (2.0 * np.pi))
     # Right-pad so len(out) == len(x).
     return np.concatenate([diffs, diffs[-1:]])
+
+
+def demod_bandwidth_for_snr(snr_db: float | None) -> float:
+    """Lowpass cutoff for ``baseband_frequency`` at ``snr_db``.
+
+    ``snr_db`` is in a 2500 Hz reference bandwidth, as
+    ``vis.VisResult.snr_db`` reports it. ``None`` or NaN (not measured)
+    gives ``DEMOD_BW_DEFAULT_HZ``.
+    """
+    if snr_db is None or not np.isfinite(snr_db):
+        return DEMOD_BW_DEFAULT_HZ
+    return float(np.interp(snr_db, _DEMOD_BW_SNR_DB, _DEMOD_BW_HZ))
+
+
+def baseband_frequency(
+    x: NDArray,
+    fs: float,
+    *,
+    bandwidth_hz: float = DEMOD_BW_DEFAULT_HZ,
+    offset_hz: float = 0.0,
+) -> NDArray[np.float64]:
+    """Per-sample frequency track from a narrow complex-baseband demod.
+
+    The pixel stage's demodulator. ``x`` is raw (not bandpassed) audio.
+    It is mixed down by ``SSTV_CENTER_HZ + offset_hz``, lowpassed to
+    ``±bandwidth_hz`` (Butterworth, forward and backward so the track is
+    not delayed) and turned into frequency from the phase step between
+    neighbouring samples. Only the tones the pixels use get through, so
+    on weak signals far less noise reaches the estimate than with the
+    1000–2500 Hz bandpass and Hilbert transform
+    (``instantaneous_frequency``); with a wide cutoff on strong signals
+    it also follows sharp edges more closely than that bandpass allows.
+    Pick the cutoff with ``demod_bandwidth_for_snr``.
+
+    The tuning error ``offset_hz`` (AFC) is removed, so tones come out
+    on their nominal frequencies. The 1200 Hz sync tone lies outside
+    narrow cutoffs and reads as noise; sync is found from the bandpassed
+    audio instead (``sync_tracker.sync_score``).
+
+    Output length matches input length, with the same sample alignment
+    as ``instantaneous_frequency``.
+    """
+    if fs <= 0:
+        raise ValueError(f"Sample rate must be positive (got {fs})")
+    if bandwidth_hz <= 0 or bandwidth_hz >= fs / 2.0:
+        raise ValueError(
+            f"bandwidth_hz must be in (0, {fs / 2.0}) for fs={fs} (got {bandwidth_hz})"
+        )
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"baseband_frequency expects a 1-D buffer, got {arr.ndim}-D")
+    if arr.size < 2:
+        return np.zeros(arr.size, dtype=np.float64)
+    centre = SSTV_CENTER_HZ + offset_hz
+    n = np.arange(arr.size, dtype=np.float64)
+    z = arr * np.exp(-2j * np.pi * centre / fs * n)
+    sos = signal.butter(_DEMOD_LOWPASS_ORDER, bandwidth_hz, fs=fs, output="sos")
+    padlen = min(3 * (2 * len(sos) + 1), arr.size - 1)
+    z = signal.sosfiltfilt(sos, z, padlen=padlen)
+    step = z[1:] * np.conj(z[:-1])
+    freq = np.angle(step) * (fs / (2.0 * np.pi)) + SSTV_CENTER_HZ
+    return np.concatenate([freq, freq[-1:]])
 
 
 def sample_pixels(
@@ -193,11 +290,15 @@ def sample_pixels(
 
 
 __all__ = [
+    "DEMOD_BW_DEFAULT_HZ",
     "SSTV_BLACK_HZ",
+    "SSTV_CENTER_HZ",
     "SSTV_SYNC_HZ",
     "SSTV_SYNC_REJECT_HZ",
     "SSTV_WHITE_HZ",
     "analytic_signal",
+    "baseband_frequency",
+    "demod_bandwidth_for_snr",
     "instantaneous_frequency",
     "sample_pixels",
 ]
