@@ -701,21 +701,28 @@ def _matched_scan(arr: NDArray, fs: int) -> tuple[int, int, int, int, float] | N
     return None
 
 
+def _moving_average(x: NDArray[np.float64], n: int) -> NDArray[np.float64]:
+    """``np.convolve(x, ones(n) / n, mode="same")`` from a running sum.
+
+    O(len(x)) instead of O(len(x) · n): the idle VIS hunt smooths a 3 s
+    buffer with 96- and 960-tap boxes on every feed, which made the
+    direct convolution its largest cost.
+    """
+    padded = np.concatenate((np.zeros(n // 2), x, np.zeros((n - 1) // 2)))
+    csum = np.concatenate(([0.0], np.cumsum(padded)))
+    return (csum[n:] - csum[:-n]) / n
+
+
 def _smoothed_tracks(
     arr: NDArray, fs: int
 ) -> tuple[NDArray, NDArray, NDArray, int]:
     """``(inst, smooth, leader_smooth, smooth_n)`` — see ``detect_vis``."""
     inst = instantaneous_frequency(arr, fs)
     smooth_n = max(1, int(round(0.002 * fs)))
-    if smooth_n > 1:
-        kernel = np.ones(smooth_n, dtype=np.float64) / smooth_n
-        smooth = np.convolve(inst, kernel, mode="same")
-    else:
-        smooth = inst
+    smooth = _moving_average(inst, smooth_n) if smooth_n > 1 else inst
     leader_smooth_n = max(1, int(round(0.020 * fs)))
     if leader_smooth_n > smooth_n:
-        lk = np.ones(leader_smooth_n, dtype=np.float64) / leader_smooth_n
-        leader_smooth = np.convolve(inst, lk, mode="same")
+        leader_smooth = _moving_average(inst, leader_smooth_n)
     else:
         leader_smooth = smooth
     return inst, smooth, leader_smooth, smooth_n

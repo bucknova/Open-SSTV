@@ -55,6 +55,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
+from scipy import fft as sp_fft
 from scipy import signal
 
 if TYPE_CHECKING:
@@ -115,11 +116,18 @@ def analytic_signal(x: NDArray) -> NDArray[np.complex128]:
     Edge samples have transient artifacts (a few percent of the buffer);
     callers that care about precise frequency at the edges should pad and
     trim.
+
+    The transform is zero-padded to a fast FFT length
+    (``scipy.fft.next_fast_len``) and trimmed back: a recording whose
+    length has a large prime factor otherwise takes seconds (12 s of a
+    17 s PD 290 ``decode_wav`` went to two such FFTs).
     """
     arr = np.asarray(x)
     if arr.ndim != 1:
         raise ValueError(f"analytic_signal expects a 1-D buffer, got {arr.ndim}-D")
-    return signal.hilbert(arr)
+    n = arr.size
+    fast = sp_fft.next_fast_len(n) if n else None
+    return np.asarray(signal.hilbert(arr, fast)[:n], dtype=np.complex128)
 
 
 def instantaneous_frequency(x: NDArray, fs: float) -> NDArray[np.float64]:

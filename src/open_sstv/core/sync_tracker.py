@@ -57,9 +57,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
-from scipy import signal
 
-from open_sstv.core.demod import SSTV_BLACK_HZ, SSTV_SYNC_HZ
+from open_sstv.core.demod import SSTV_BLACK_HZ, SSTV_SYNC_HZ, analytic_signal
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -172,7 +171,7 @@ def sync_score(
     tp = max(1, int(round(porch_ms / 1000.0 * fs)))
     if arr.size < ts + tp + 1:
         return out
-    z = signal.hilbert(arr)
+    z = analytic_signal(arr)
     # Phase ramps are referenced to the buffer start; only |corr| is used,
     # so the reference phase is irrelevant.
     w = 2.0 * np.pi * np.arange(arr.size) / fs

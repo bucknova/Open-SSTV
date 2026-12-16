@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy import signal
 
-from open_sstv.core.demod import SSTV_BLACK_HZ, SSTV_SYNC_HZ
+from open_sstv.core.demod import SSTV_BLACK_HZ, SSTV_SYNC_HZ, analytic_signal
 from open_sstv.core.modes import MODE_TABLE, Mode
 from open_sstv.core.sync_tracker import sync_score
 from open_sstv.core.vis import _bandpass_power
@@ -133,6 +133,11 @@ def _candidate_modes() -> list[ModeSpec]:
     return list(best.values())
 
 
+def _abs2(z: NDArray[np.complex128]) -> NDArray[np.float64]:
+    """``|z|²`` without the square root ``np.abs`` takes."""
+    return np.asarray(z.real * z.real + z.imag * z.imag)
+
+
 class _ScoreBank:
     """Sync matched-filter scores (``sync_tracker.sync_score``) for any
     sync/porch shape at one tuning offset, sharing the mixing work: the
@@ -158,7 +163,6 @@ class _ScoreBank:
         out = np.zeros(size)
         n = size - ts - tp + 1
         if n > 0:
-            i = np.arange(n)
             # Long syncs are correlated in chunks of at most
             # ``_SYNC_CHUNK_MS`` whose energies add: the same score for a
             # clean tone, but a 30 Hz tuning error (half a trial step)
@@ -166,13 +170,16 @@ class _ScoreBank:
             # it let Scottie DX's shorter template win on PD 90 audio.
             chunks = max(1, int(np.ceil(sync_ms / _SYNC_CHUNK_MS)))
             edges = np.round(np.linspace(0, ts, chunks + 1)).astype(int)
+            # Slices, not index arrays, and |z|² as re² + im²: this runs
+            # for every shape and offset on each sync-start check.
+            sync, porch = self._sync, self._porch
             a = np.zeros(n)
             for c0, c1 in zip(edges[:-1], edges[1:], strict=True):
-                a += np.abs(self._sync[i + c1] - self._sync[i + c0]) ** 2 / (c1 - c0)
-            b = np.abs(self._porch[i + ts + tp] - self._porch[i + ts]) ** 2 / tp
-            e = self._energy[i + ts + tp] - self._energy[i]
+                a += _abs2(sync[c1 : c1 + n] - sync[c0 : c0 + n]) / (c1 - c0)
+            a += _abs2(porch[ts + tp : ts + tp + n] - porch[ts : ts + n]) / tp
+            e = self._energy[ts + tp : ts + tp + n] - self._energy[:n]
             with np.errstate(divide="ignore", invalid="ignore"):
-                out[:n] = np.clip(np.nan_to_num(np.where(e > 0, (a + b) / e, 0.0)), 0, 1)
+                out[:n] = np.clip(np.nan_to_num(np.where(e > 0, a / e, 0.0)), 0, 1)
         step = self._fs // 1000
         m = size // step
         return out[: m * step].reshape(m, step).max(axis=1)
@@ -228,7 +235,7 @@ def detect_line_sync(
     # keeps this much history, so waiting costs no lines.
     if total_ms < (min_lines + 1) * max(s.line_time_ms for s in candidates):
         return None
-    analytic = signal.hilbert(dec)
+    analytic = analytic_signal(dec)
     banks = {off: _ScoreBank(analytic, _DETECT_FS, off) for off in _OFFSETS_HZ}
     tracks: dict[tuple[float, float, float], NDArray] = {}
 
