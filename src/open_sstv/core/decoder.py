@@ -1080,8 +1080,11 @@ class Decoder:
         if self._since_vis_watch < int(_VIS_WATCH_INTERVAL_S * self._fs):
             return None
         self._since_vis_watch = 0
-        window = np.concatenate(self._vis_watch)
+        # Collapse to one array of at most ``cap`` samples: chunk-wise
+        # popping above cannot trim inside a single collapsed array.
+        window = np.concatenate(self._vis_watch)[-cap:]
         self._vis_watch = [window]
+        self._vis_watch_n = window.size
         vis_result = detect_vis_afc(
             _bandpass(window, self._fs), self._fs, weak_signal=self._weak_signal
         )

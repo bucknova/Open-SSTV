@@ -953,6 +953,24 @@ def test_vis_takes_over_from_sync_start() -> None:
     assert _mean_abs_luma_error(completed[0].image, r36_src) < 25.0
 
 
+def test_vis_watch_window_stays_bounded() -> None:
+    """The VIS hunt kept up during a sync-start image looks at the last
+    few seconds only. Its window once grew with the image, so each check
+    took longer (0.9 s per check late in a Martin M2), and the worker
+    thread that also feeds the waterfall stalled once a second."""
+    fs = 48_000
+    dx = _to_float(encode(_colour_blocks(320, 256), Mode.SCOTTIE_DX, sample_rate=fs))
+    audio = _hf_noise(dx[int(0.910 * fs) + 60 * fs :][: 45 * fs], 10.0)
+    dec = Decoder(fs, sync_start=True)
+    peak = 0
+    for i in range(0, audio.size, 4800):
+        dec.feed(audio[i : i + 4800])
+        peak = max(peak, sum(c.size for c in dec._vis_watch))
+    assert dec._from_sync_start
+    # The 3 s window plus up to one 1 s check interval gathered since.
+    assert peak <= int(4.0 * fs) + 4800
+
+
 def test_decode_wav_without_vis_uses_line_sync() -> None:
     """A recording whose VIS header is missing still decodes."""
     fs = 48_000
