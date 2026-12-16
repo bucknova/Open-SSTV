@@ -179,7 +179,7 @@ def decode_wav(
     if offset:
         filtered = _bandpass(arr, fs, offset)
     inst = baseband_frequency(
-        arr, fs, bandwidth_hz=demod_bandwidth_for_snr(snr_db), offset_hz=offset
+        arr, fs, bandwidth_hz=demod_bandwidth_for_snr(snr_db, spec), offset_hz=offset
     )
     line_starts = _line_grid(spec, filtered, fs, vis_end, offset, refine=True)
     # Truncated buffer: the tracker stops at the last line whose sync
@@ -1059,7 +1059,7 @@ class Decoder:
             vis_code,
             vis_end,
             vis_result.offset_hz,
-            demod_bandwidth_for_snr(vis_result.snr_db),
+            demod_bandwidth_for_snr(vis_result.snr_db, MODE_TABLE[mode]),
         )
 
     def _watch_for_vis(self, arr: NDArray[np.float64]) -> list[DecoderEvent] | None:
@@ -1106,7 +1106,7 @@ class Decoder:
             vis_result.code,
             vis_result.end,
             vis_result.offset_hz,
-            demod_bandwidth_for_snr(vis_result.snr_db),
+            demod_bandwidth_for_snr(vis_result.snr_db, MODE_TABLE[mode]),
         )
 
     def _push_sync_history(self, arr: NDArray) -> None:
@@ -1171,7 +1171,7 @@ class Decoder:
             spec.vis_code,
             vis_end,
             lock.offset_hz,
-            demod_bandwidth_for_snr(lock.snr_db),
+            demod_bandwidth_for_snr(lock.snr_db, spec),
         )
         # Still decoding this image (it may already have completed from
         # the history): keep the VIS hunt going, seeded with the latest

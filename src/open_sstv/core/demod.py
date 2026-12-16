@@ -61,6 +61,8 @@ from scipy import signal
 if TYPE_CHECKING:
     from numpy.typing import NDArray
 
+    from open_sstv.core.modes import ModeSpec
+
 
 #: SSTV black tone — the low end of the color-luma frequency range.
 SSTV_BLACK_HZ: float = 1500.0
@@ -86,6 +88,29 @@ SSTV_CENTER_HZ: float = (SSTV_BLACK_HZ + SSTV_WHITE_HZ) / 2.0
 #: ceiling keeps mains hum and other low-frequency audio out.
 _DEMOD_BW_SNR_DB: tuple[float, ...] = (8.0, 14.0, 17.0, 20.0, 25.0, 30.0, 35.0)
 _DEMOD_BW_HZ: tuple[float, ...] = (500.0, 650.0, 800.0, 950.0, 1100.0, 1250.0, 1400.0)
+
+#: RGB modes (Martin, Scottie, Wraase, Pasokon: one full-resolution scan
+#: per colour) want a wider cutoff than the table above once the signal
+#: is above ~5 dB, and the faster the pixels the wider: a narrow filter
+#: smears a 0.23 ms Martin M2 pixel over two or three. Best cutoff (Hz)
+#: by SNR (rows, ``_DEMOD_BW_SNR_DB_RGB``) and luma pixel time (columns,
+#: ``_DEMOD_BW_PIXEL_MS_RGB``), measured on Martin M2 / Scottie S2,
+#: Martin M1 / Scottie S1, Wraase SC2-180 and Scottie DX with a photo and
+#: a test card (sharp edges and text), each scored against its source
+#: with exact line timing. Interpolated in both, clamped at the edges.
+#: Within 0.2 dB of the old Hilbert demodulator or better for every RGB
+#: mode tried (Pasokon P3 too) from 0 to 25 dB. The YCbCr modes (PD,
+#: Robot 36) sat within 0.1 dB of the table above at every SNR.
+_DEMOD_BW_SNR_DB_RGB: tuple[float, ...] = (0.0, 5.0, 10.0, 15.0, 20.0, 25.0)
+_DEMOD_BW_PIXEL_MS_RGB: tuple[float, ...] = (0.25, 0.45, 0.73, 1.08)
+_DEMOD_BW_HZ_RGB: tuple[tuple[float, ...], ...] = (
+    (500.0, 500.0, 500.0, 500.0),
+    (600.0, 600.0, 600.0, 500.0),
+    (800.0, 700.0, 700.0, 600.0),
+    (1100.0, 950.0, 700.0, 600.0),
+    (1300.0, 1100.0, 800.0, 600.0),
+    (1800.0, 1300.0, 800.0, 600.0),
+)
 
 #: Cutoff used when no SNR estimate is available. Within ~1 dB of the
 #: best choice from 0 to 20 dB SNR and about level with the old
@@ -150,15 +175,23 @@ def instantaneous_frequency(x: NDArray, fs: float) -> NDArray[np.float64]:
     return np.concatenate([diffs, diffs[-1:]])
 
 
-def demod_bandwidth_for_snr(snr_db: float | None) -> float:
+def demod_bandwidth_for_snr(snr_db: float | None, spec: ModeSpec | None = None) -> float:
     """Lowpass cutoff for ``baseband_frequency`` at ``snr_db``.
 
     ``snr_db`` is in a 2500 Hz reference bandwidth, as
     ``vis.VisResult.snr_db`` reports it. ``None`` or NaN (not measured)
-    gives ``DEMOD_BW_DEFAULT_HZ``.
+    gives ``DEMOD_BW_DEFAULT_HZ``. With ``spec``, an RGB mode gets the
+    cutoff for its pixel time (``_DEMOD_BW_HZ_RGB``); other modes, or no
+    ``spec``, the general table.
     """
     if snr_db is None or not np.isfinite(snr_db):
         return DEMOD_BW_DEFAULT_HZ
+    if spec is not None and len(spec.color_layout) == 3:
+        pixel_ms = (spec.line_time_ms - spec.sync_pulse_ms) / (3 * spec.width)
+        by_snr = [
+            float(np.interp(pixel_ms, _DEMOD_BW_PIXEL_MS_RGB, row)) for row in _DEMOD_BW_HZ_RGB
+        ]
+        return float(np.interp(snr_db, _DEMOD_BW_SNR_DB_RGB, by_snr))
     return float(np.interp(snr_db, _DEMOD_BW_SNR_DB, _DEMOD_BW_HZ))
 
 

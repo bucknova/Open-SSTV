@@ -127,7 +127,7 @@ def run_one(args: tuple[str, float, int, float]) -> dict:
         filt = sstv_bandpass(noisy, FS, afc)
     snr = v.snr_db if v is not None else None
     inst = baseband_frequency(
-        noisy, FS, bandwidth_hz=demod_bandwidth_for_snr(snr), offset_hz=afc
+        noisy, FS, bandwidth_hz=demod_bandwidth_for_snr(snr, spec), offset_hz=afc
     )
 
     # Pixel stage with oracle timing (and the measured AFC offset).

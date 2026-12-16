@@ -295,3 +295,62 @@ def test_demod_bandwidth_for_snr_widens_with_snr() -> None:
 @pytest.mark.parametrize("snr", [None, float("nan")])
 def test_demod_bandwidth_for_snr_defaults_when_unmeasured(snr: float | None) -> None:
     assert demod_bandwidth_for_snr(snr) == DEMOD_BW_DEFAULT_HZ
+
+
+def test_demod_bandwidth_rgb_modes_widen_with_pixel_rate() -> None:
+    """RGB modes get a wider cutoff the faster their pixels, above ~5 dB;
+    YCbCr modes (PD, Robot 36) keep the general table."""
+    from open_sstv.core.modes import MODE_TABLE, Mode
+
+    def bw(mode: Mode, snr: float) -> float:
+        return demod_bandwidth_for_snr(snr, MODE_TABLE[mode])
+
+    order = [Mode.MARTIN_M2, Mode.MARTIN_M1, Mode.WRAASE_SC2_180, Mode.SCOTTIE_DX]
+    at_20 = [bw(m, 20.0) for m in order]
+    assert at_20 == sorted(at_20, reverse=True) and at_20[0] > at_20[-1]
+    assert bw(Mode.MARTIN_M2, 15.0) > demod_bandwidth_for_snr(15.0)
+    for m in order:
+        assert bw(m, 0.0) == 500.0
+    for m in (Mode.PD_120, Mode.ROBOT_36):
+        for snr in (0.0, 10.0, 20.0, 30.0):
+            assert bw(m, snr) == demod_bandwidth_for_snr(snr)
+    assert bw(Mode.MARTIN_M2, float("nan")) == DEMOD_BW_DEFAULT_HZ
+
+
+def test_demod_bandwidth_keeps_fast_rgb_edges() -> None:
+    """Martin M2 carrying sharp graphics at 15 dB SNR: the cutoff for its
+    pixel time scores clearly better than the general table, which smears
+    each edge over two or three pixels (on air it lost to the old
+    Hilbert demodulator)."""
+    from PIL import Image, ImageDraw
+
+    from open_sstv.core import decoder as dec
+    from open_sstv.core.encoder import encode
+    from open_sstv.core.modes import MODE_TABLE, Mode
+    from open_sstv.core.sync import first_sync_offset_samples
+
+    fs = 48_000
+    spec = MODE_TABLE[Mode.MARTIN_M2]
+    img = Image.new("RGB", (spec.width, spec.height), "black")
+    draw = ImageDraw.Draw(img)
+    for x in range(0, spec.width, 8):
+        draw.rectangle([x, 0, x + 3, spec.height], fill=(255, 220, 0))
+    audio = encode(img, Mode.MARTIN_M2, sample_rate=fs).astype(np.float64) / 32768.0
+    power = float(np.mean(audio**2))
+    noise = np.random.default_rng(5).normal(
+        0.0, math.sqrt(power / 10 ** (15.0 / 10) * (fs / 2) / 2500), audio.size
+    )
+    noisy = audio + noise
+    first = 0.910 * fs + first_sync_offset_samples(spec, fs)
+    period = spec.line_time_ms / 1000.0 * fs
+    grid = [int(round(first + k * period)) for k in range(spec.height)]
+    ref = np.asarray(img, dtype=np.float64)
+
+    def err(bandwidth: float) -> float:
+        inst = baseband_frequency(noisy, fs, bandwidth_hz=bandwidth)
+        out = np.asarray(dec._PIXEL_DECODERS[Mode.MARTIN_M2](inst, fs, spec, grid))
+        return float(np.mean((out.astype(np.float64) - ref) ** 2))
+
+    tuned = err(demod_bandwidth_for_snr(15.0, spec))
+    general = err(demod_bandwidth_for_snr(15.0))
+    assert 10 * math.log10(general / tuned) > 1.0

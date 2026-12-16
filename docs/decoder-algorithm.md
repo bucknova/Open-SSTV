@@ -193,15 +193,34 @@ the AFC offset), lowpassed to ±*B* with a 4th-order Butterworth applied
 forward and backward (no delay), and the frequency is read from the
 phase step between neighbouring samples.
 
-The cutoff *B* trades noise against edge sharpness, and the best choice
-moves with SNR but hardly with mode: ±500 Hz below 8 dB, ±950 Hz at
-20 dB, ±1400 Hz from 35 dB (``demod.demod_bandwidth_for_snr``,
-interpolated). The VIS header supplies the SNR: ``vis._leader_snr_db``
+The cutoff *B* trades noise against edge sharpness.
+``demod.demod_bandwidth_for_snr(snr_db, spec)`` interpolates between
+measured cutoffs. For YCbCr modes (PD and Robot 36) or with no mode
+specified, the general table gives ±500 Hz up to 8 dB SNR, ±950 Hz at
+20 dB, and ±1400 Hz at 35 dB and above. RGB modes (Martin, Scottie,
+Wraase, and Pasokon) scan each colour at full resolution. A second
+table gives *B* as a function of SNR and luma pixel time,
+(line time − sync duration) / (3 × width). Above about 5 dB, shorter
+pixels need a wider cutoff. A narrow filter can spread one Martin M2
+pixel across two or three pixels. At 20 dB the cutoffs are about
+±1300 Hz for Martin M2 and Scottie S2 (0.23–0.28 ms), ±1100 Hz for
+Martin M1 and Scottie S1 (0.44–0.46 ms), ±800 Hz for Wraase SC2-180
+(0.73 ms), and ±600 Hz for Scottie DX (1.08 ms). At 0 dB all RGB modes
+use ±500 Hz. For the RGB measurements, a photo and a test card with
+sharp edges and text were decoded on the exact line grid and scored
+against the originals. On the test card the RGB table scored up to
+about 3 dB better than the general table at 15–25 dB. In every RGB mode
+tested from 0 to 25 dB SNR, no score fell more than 0.2 dB below that of
+the old bandpass and Hilbert demodulator.
+
+The VIS header supplies the SNR: ``vis._leader_snr_db``
 takes the leader's main-lobe energy over the median noise level
 elsewhere in the passband, corrected for the bandpass response, and is
-within about 1 dB from −2 to 40 dB. Without an estimate the cutoff is
-±700 Hz. The 1200 Hz sync tone falls outside narrow cutoffs, which is
-why sync is not found from this track.
+within about 1 dB from −2 to 40 dB. For a sync start without VIS, the
+SNR is estimated from the sync pulses. Short pulses can leave too few
+samples for an estimate. Without an estimate the cutoff is ±700 Hz.
+The 1200 Hz sync tone falls outside narrow cutoffs, which is why sync
+is not found from this track.
 
 Compared with demodulating the bandpassed audio with a Hilbert
 transform, decoded images (exact line timing, scored against the source
