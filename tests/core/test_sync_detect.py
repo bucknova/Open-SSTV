@@ -134,3 +134,26 @@ def test_waits_until_every_mode_can_compete() -> None:
 def test_degenerate_input() -> None:
     assert detect_line_sync(np.array([]), FS) is None
     assert detect_line_sync(np.zeros((2, 10)), FS) is None
+
+
+def test_few_line_folds_need_a_higher_bar() -> None:
+    """A fold over few lines (Scottie DX fits 9–11 in the window) peaks
+    far higher on noise, so it must clear a higher bar; long folds keep
+    the base one."""
+    from open_sstv.core.sync_detect import MIN_FOLD_Z, _min_fold_z
+
+    assert _min_fold_z(11) == _min_fold_z(15) == 12.5
+    assert _min_fold_z(16) == _min_fold_z(30) == 10.0
+    assert _min_fold_z(31) == _min_fold_z(80) == MIN_FOLD_Z
+
+
+@pytest.mark.parametrize("mode", [Mode.SCOTTIE_DX, Mode.PASOKON_P7])
+@pytest.mark.parametrize("seed", [1, 3])
+def test_few_line_modes_still_lock_at_minus_3_db(mode: Mode, seed: int) -> None:
+    """The higher bar still passes the slow modes at −3 dB SNR (these
+    seeds are the weakest folds of the ones tried, z 12.6–12.8)."""
+    audio, syncs = _signal(mode)
+    start = int(syncs[0] + 10 * FS)
+    noisy = _degrade(audio, -3.0, 20.0, seed)[start : start + 12 * FS]
+    lock = detect_line_sync(sstv_bandpass(noisy, FS), FS)
+    assert lock is not None and lock.mode == mode and lock.lines <= 15

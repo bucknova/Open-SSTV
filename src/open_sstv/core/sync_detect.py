@@ -25,7 +25,8 @@ Algorithm
    unless a mode at a whole sub-multiple of its period scores nearly
    as well (Robot 36 against Scottie DX, whose period is 7 × 150 ms).
    The winner is accepted once its fold peaks ``MIN_FOLD_Z`` robust
-   standard deviations above its median; its peak phase and period give
+   standard deviations above its median, or more when it folds few lines
+   (``_FEW_LINES_Z``); its peak phase and period give
    every line's sync, refined at the full sample rate.
 4. The first line is the earliest one whose sync is actually present
    (``_first_line``), so audio before the transmission is not decoded
@@ -70,6 +71,23 @@ MIN_LINES: int = 8
 #: deviations above the fold's median. Noise alone peaks around 4–6 (the
 #: maximum over every mode, period, offset and phase tried).
 MIN_FOLD_Z: float = 8.0
+
+#: A fold over few lines peaks far higher on noise: on air, 12 s folds of
+#: Scottie DX (9–11 lines) cleared z 8 about 150 times in a day, almost
+#: all at 8–10 and once at 13, while real locks on 22+ lines scored
+#: 13–61. So the bar rises as the lines fall: ``(max lines, z)``, first
+#: match wins, ``MIN_FOLD_Z`` above the last. Real signals at −3 dB
+#: (2500 Hz) still clear it: Scottie DX and Pasokon P7 score 12.6–14.5,
+#: PD 180/240/290 28+, Scottie S1 14–15, Martin M1 16–21.
+_FEW_LINES_Z: tuple[tuple[int, float], ...] = ((15, 12.5), (30, 10.0))
+
+
+def _min_fold_z(n_lines: int) -> float:
+    """Fold peak needed to accept a mode folded over ``n_lines``."""
+    for max_lines, z in _FEW_LINES_Z:
+        if n_lines <= max_lines:
+            return z
+    return MIN_FOLD_Z
 
 #: Line-period search, as a fraction of the nominal period.
 _PERIOD_SPAN: float = 0.003
@@ -219,7 +237,8 @@ def detect_line_sync(
     with the highest fold contrast wins: the right sync shape at the
     right period lines up every pulse, while a harmonic period or a
     near-miss shape catches only some of them, or only part of each.
-    Returns ``None`` until the winner's fold clears ``MIN_FOLD_Z``.
+    Returns ``None`` until the winner's fold clears its bar
+    (``MIN_FOLD_Z``, higher for few lines).
     """
     arr = np.asarray(filtered, dtype=np.float64)
     if arr.ndim != 1 or fs < 1000 or arr.size == 0:
@@ -277,7 +296,7 @@ def detect_line_sync(
     # (contrast 0.60) while Wraase SC2-180 passed at z 23 (contrast
     # 0.28). If the best mode is not yet clear, wait for more lines.
     best = max(found, key=lambda f: f[1])
-    if best[0] < MIN_FOLD_Z:
+    if best[0] < max(MIN_FOLD_Z, _min_fold_z(best[6])):
         return None
     # A period that is a whole multiple of another mode's (Scottie DX is
     # 7 × Robot 36) folds the shorter mode's pulses just as well. The
