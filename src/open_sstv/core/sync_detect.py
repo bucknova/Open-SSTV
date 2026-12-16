@@ -312,9 +312,12 @@ def detect_line_sync(
     ):
         first_sync += line_period
     offset, snr_db = _measure_sync_tone(arr, fs, spec, first_sync, line_period, offset)
-    # Never move further from the matching trial than the trial grid
-    # allows: a larger jump is noise, not tuning.
-    offset = float(np.clip(offset, off - _MAX_REFINE_HZ, off + _MAX_REFINE_HZ))
+    # The tone at the sync positions must lie near the trial that
+    # matched. Further out it is not this signal's sync: interference
+    # with a line-like period (on air it pinned the offset at the limit,
+    # +195 Hz, over and over) and no sync tone.
+    if abs(offset - off) > _MAX_REFINE_HZ:
+        return None
     return SyncLock(
         mode=spec.name,
         first_sync=first_sync,

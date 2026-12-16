@@ -202,6 +202,11 @@ def decode_wav(
 #: (Scottie DX, 9.5 s).
 _SYNC_WINDOW_S: float = 12.0
 _SYNC_CHECK_INTERVAL_S: float = 2.0
+#: While an image started from line sync is decoding, the VIS hunt goes
+#: on over the last ``_IDLE_WINDOW_S`` of audio this often. A sync start
+#: can lock onto interference that runs for minutes; a real VIS must
+#: still win.
+_VIS_WATCH_INTERVAL_S: float = 1.0
 
 
 def _find_sync_lock(filtered: NDArray, fs: int) -> tuple[int, SyncLock] | None:
@@ -858,6 +863,13 @@ class Decoder:
         self._sync_hist: list[np.ndarray] = []
         self._sync_hist_n: int = 0
         self._since_sync_check: int = 0
+        # Set while decoding an image that began from line sync: the
+        # recent audio and samples since the last VIS check, so a real
+        # VIS can take over from a sync start.
+        self._from_sync_start: bool = False
+        self._vis_watch: list[np.ndarray] = []
+        self._vis_watch_n: int = 0
+        self._since_vis_watch: int = 0
         self._incremental_decode = incremental_decode
         self._buffer: list[np.ndarray] = []
         self._state = _DecoderState.IDLE
@@ -990,6 +1002,10 @@ class Decoder:
             if self._sync_start and arr.size > 0:
                 self._push_sync_history(arr)
             return self._feed_idle(self._joined())
+        if self._from_sync_start and arr.size > 0:
+            took_over = self._watch_for_vis(arr)
+            if took_over is not None:
+                return took_over
         if self._incremental_decode and self._incremental_dec is not None:
             # v0.6.14 audit D-M1: the incremental backend only ever needs
             # the new chunk. This used to re-concatenate the whole retained
@@ -1042,6 +1058,50 @@ class Decoder:
             mode,
             vis_code,
             vis_end,
+            vis_result.offset_hz,
+            demod_bandwidth_for_snr(vis_result.snr_db),
+        )
+
+    def _watch_for_vis(self, arr: NDArray[np.float64]) -> list[DecoderEvent] | None:
+        """Hunt for a VIS while decoding an image begun from line sync.
+
+        Keeps the last ``_IDLE_WINDOW_S`` of audio and, every
+        ``_VIS_WATCH_INTERVAL_S``, runs the IDLE VIS search on it. A VIS
+        for a known mode abandons the sync-start image (it is not
+        completed or saved) and starts the VIS image from that window;
+        returns its events. Returns ``None`` to carry on decoding.
+        """
+        self._vis_watch.append(arr)
+        self._vis_watch_n += arr.size
+        self._since_vis_watch += arr.size
+        cap = int(_IDLE_WINDOW_S * self._fs)
+        while self._vis_watch_n - self._vis_watch[0].size >= cap:
+            self._vis_watch_n -= self._vis_watch.pop(0).size
+        if self._since_vis_watch < int(_VIS_WATCH_INTERVAL_S * self._fs):
+            return None
+        self._since_vis_watch = 0
+        window = np.concatenate(self._vis_watch)
+        self._vis_watch = [window]
+        vis_result = detect_vis_afc(
+            _bandpass(window, self._fs), self._fs, weak_signal=self._weak_signal
+        )
+        if vis_result is None or self._is_cancelled():
+            return None
+        mode = mode_from_vis(vis_result.code)
+        if mode is None:
+            return None
+        _log.info(
+            "VIS for %s while decoding a sync-start %s; switching to it",
+            mode.value,
+            self._mode.value if self._mode is not None else "image",
+        )
+        self.reset()
+        self._set_buffer(window)
+        return self._begin_image(
+            window,
+            mode,
+            vis_result.code,
+            vis_result.end,
             vis_result.offset_hz,
             demod_bandwidth_for_snr(vis_result.snr_db),
         )
@@ -1102,7 +1162,7 @@ class Decoder:
             (hist.size - vis_end) / self._fs,
         )
         self._set_buffer(hist)
-        return self._begin_image(
+        events = self._begin_image(
             hist,
             lock.mode,
             spec.vis_code,
@@ -1110,6 +1170,16 @@ class Decoder:
             lock.offset_hz,
             demod_bandwidth_for_snr(lock.snr_db),
         )
+        # Still decoding this image (it may already have completed from
+        # the history): keep the VIS hunt going, seeded with the latest
+        # audio so a VIS that just began is caught.
+        if self._state == _DecoderState.DECODING:
+            self._from_sync_start = True
+            tail = hist[-int(_IDLE_WINDOW_S * self._fs):]
+            self._vis_watch = [tail]
+            self._vis_watch_n = tail.size
+            self._since_vis_watch = 0
+        return events
 
     def _begin_image(
         self,
@@ -1357,6 +1427,10 @@ class Decoder:
         self._incremental_max_row = 0
         self._retained_buffer_trimmed = False
         self._clear_sync_history()
+        self._from_sync_start = False
+        self._vis_watch = []
+        self._vis_watch_n = 0
+        self._since_vis_watch = 0
 
     def _set_buffer(self, arr: NDArray) -> None:
         """Replace the buffered audio with ``arr`` (keeps the count right)."""

@@ -932,6 +932,27 @@ def test_live_decoder_sync_start_mid_image() -> None:
     assert errs[row] < vis_err + 5.0
 
 
+def test_vis_takes_over_from_sync_start() -> None:
+    """A sync start must not deafen the decoder to a real VIS. Tuning in
+    mid-way through a Scottie DX image starts it from line sync; when
+    that signal stops and a Robot 36 image with a VIS follows, the
+    Robot 36 image starts and completes, and the Scottie DX image is
+    dropped rather than run for its remaining four minutes."""
+    fs = 48_000
+    dx = _to_float(encode(_colour_blocks(320, 256), Mode.SCOTTIE_DX, sample_rate=fs))
+    r36_src = _colour_blocks(320, 240)
+    r36 = _to_float(encode(r36_src, Mode.ROBOT_36, sample_rate=fs))
+    mid_dx = dx[int(0.910 * fs) + 60 * fs :][: 16 * fs]
+    audio = _hf_noise(np.concatenate([mid_dx, np.zeros(fs // 2), r36, np.zeros(fs)]), 10.0)
+
+    events = _live_events(audio, sync_start=True)
+    started = [e.mode for e in events if isinstance(e, ImageStarted)]
+    assert started == [Mode.SCOTTIE_DX, Mode.ROBOT_36]
+    completed = [e for e in events if isinstance(e, ImageComplete)]
+    assert [e.mode for e in completed] == [Mode.ROBOT_36]
+    assert _mean_abs_luma_error(completed[0].image, r36_src) < 25.0
+
+
 def test_decode_wav_without_vis_uses_line_sync() -> None:
     """A recording whose VIS header is missing still decodes."""
     fs = 48_000
