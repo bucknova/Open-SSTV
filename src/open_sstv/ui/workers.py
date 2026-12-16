@@ -2406,6 +2406,17 @@ class RxWorker(QObject):
         # every progressive image is full-sized with black rows for
         # the un-decoded tail).
         if self._last_progress_image is not None and self._last_progress_lines > 0:
+            # Its recording too, as for a complete image (the slot pairs
+            # it with the image_complete that follows). Ended images are
+            # where false starts show up, so they are worth keeping.
+            raw = self._decoder.partial_buffer()
+            if isinstance(raw, np.ndarray) and raw.size > 0:
+                self.rx_audio_ready.emit(
+                    raw.copy(),
+                    self._decoding_mode,
+                    self._decoding_vis,
+                    self._sample_rate,
+                )
             self.image_complete.emit(
                 self._last_progress_image,
                 self._decoding_mode,

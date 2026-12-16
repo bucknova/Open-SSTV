@@ -961,6 +961,17 @@ class Decoder:
         self._last_complete_buffer = None
         return buf
 
+    def partial_buffer(self) -> np.ndarray | None:
+        """The audio of the image being decoded, or ``None`` when idle.
+
+        For a caller that ends the image early (the RX watchdog), so a
+        truncated image can keep its recording like a complete one. The
+        buffer is live: copy it before ``reset()`` or the next ``feed``.
+        """
+        if self._state != _DecoderState.DECODING or self._buffered == 0:
+            return None
+        return self._joined()
+
     def set_cancel_event(self, event: threading.Event | None) -> None:
         """Register a ``threading.Event`` that can interrupt in-flight decodes.
 

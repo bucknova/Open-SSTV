@@ -22,6 +22,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tests (all 22 modes, 20 to −3 dB SNR in a 2500 Hz bandwidth, on frequency
   and 90 Hz off), it chose the right mode every time; ten minutes of white
   noise produced no false starts.
+- **Images cut short keep their recording.** With "Save audio file
+  alongside each decoded image" on, an image that ends early because
+  the signal faded is now saved with its audio, as a complete image is.
 
 ### Changed
 

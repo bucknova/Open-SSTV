@@ -606,6 +606,51 @@ class TestRxWatchdog:
         assert worker._decoding_mode is None
         worker._decoder.reset.assert_called_once()
 
+    def test_watchdog_keeps_the_partial_images_audio(self, qapp) -> None:
+        """A truncated image gets its recording like a complete one:
+        ``rx_audio_ready`` carries a copy of the decoder's buffer, before
+        the ``image_complete`` it is paired with."""
+        import time
+
+        from open_sstv.ui.workers import _RX_WATCHDOG_LINE_FLOOR_S
+
+        worker = RxWorker(sample_rate=48_000, flush_samples=1)
+        prog_image = Image.new("RGB", (320, 256), (10, 20, 30))
+        recorded = np.arange(4800, dtype=np.float64)
+        worker._decoder = MagicMock()
+        worker._decoder.partial_buffer.return_value = recorded
+        worker._decoder.feed.side_effect = [
+            [
+                ImageStarted(mode=Mode.SCOTTIE_S2, vis_code=56),
+                ImageProgress(
+                    image=prog_image,
+                    mode=Mode.SCOTTIE_S2,
+                    vis_code=56,
+                    lines_decoded=60,
+                    lines_total=256,
+                ),
+            ],
+            [],
+        ]
+        order: list[str] = []
+        audio: list[tuple] = []
+        worker.rx_audio_ready.connect(
+            lambda a, m, v, sr: (order.append("audio"), audio.append((a, m, v, sr)))
+        )
+        worker.image_complete.connect(lambda *_: order.append("image"))
+
+        worker.feed_chunk(np.zeros(10, dtype=np.float32))
+        worker._last_progress_time = time.monotonic() - (
+            _RX_WATCHDOG_LINE_FLOOR_S + 10.0
+        )
+        worker.feed_chunk(np.zeros(10, dtype=np.float32))
+
+        assert order == ["audio", "image"]
+        arr, mode, vis, sr = audio[0]
+        np.testing.assert_array_equal(arr, recorded)
+        assert arr is not recorded
+        assert (mode, vis, sr) == (Mode.SCOTTIE_S2, 56, 48_000)
+
     def test_watchdog_trips_on_total_elapsed(self, qapp) -> None:
         """Catches the case where lines trickle in but the total
         transmission time has blown past the expected mode duration

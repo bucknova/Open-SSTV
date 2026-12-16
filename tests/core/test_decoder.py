@@ -983,3 +983,23 @@ def test_decode_wav_without_vis_uses_line_sync() -> None:
     # ~17 on this smooth gradient: at 10 dB the pixel filter keeps the old
     # demodulator's sharpness (for text), which lets more noise through.
     assert _mean_abs_luma_error(result.image, original) < 20.0
+
+
+def test_partial_buffer_holds_the_image_being_decoded() -> None:
+    """The RX watchdog saves a truncated image's audio from
+    ``partial_buffer``: the audio fed since the image began while
+    decoding, nothing when idle."""
+    fs = 48_000
+    audio = _to_float(encode(_colour_blocks(320, 240), Mode.ROBOT_36, sample_rate=fs))
+    dec = Decoder(fs)
+    assert dec.partial_buffer() is None
+    half = audio[: audio.size // 2]
+    for i in range(0, half.size, 4800):
+        dec.feed(half[i : i + 4800])
+    buf = dec.partial_buffer()
+    assert buf is not None
+    # From just before the VIS (the idle trim keeps up to 3 s) to now.
+    assert half.size - 3 * fs <= buf.size <= half.size
+    np.testing.assert_allclose(buf[-4800:], half[-4800:])
+    dec.reset()
+    assert dec.partial_buffer() is None
