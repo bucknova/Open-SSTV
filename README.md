@@ -151,14 +151,22 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history. &nbsp;|&nbsp;
   The previous threshold on the demodulated frequency became unreliable
   around 10 dB SNR, causing skew and tearing. Robot 36 produced no image
   at 1 dB or below. With the new fit, image quality matches a decode with
-  exact line timing down to about −1 dB SNR. VIS detection limits reception
-  at roughly −1 to −2 dB SNR (2500 Hz bandwidth, the usual HF/SSB reference).
+  exact line timing down to about −1 dB SNR (2500 Hz bandwidth, the usual
+  HF/SSB reference). VIS headers decode reliably down to about −6 dB SNR.
 - **Adaptive pixel filtering** -- for live and WAV decoding in every mode,
   the decoder measures the signal-to-noise ratio (SNR) of the 1900 Hz
   leader in the VIS header. Pixel demodulation now uses a filter centered
   on the image tones (1500-2300 Hz) in place of the fixed 1000-2500 Hz
   filter. The width adjusts automatically, narrow for weak signals and
   wide for strong signals. Sync detection is unchanged.
+- **Sync start** -- if you tune in late or miss the VIS header in noise,
+  enable Weak-signal mode under Settings → Audio → Receive. After a few
+  seconds, the remaining lines appear from the top down. The interval
+  between sync pulses gives the mode, and the pulses also provide tuning
+  and SNR estimates. For Martin M1/M3, M2/M4, Scottie S1/S3, and S2/S4,
+  both modes in each pair have the same timing, so reception defaults to
+  full height. WAV decoding always tries sync start if VIS is missing
+  and requires a complete image.
 - **Automatic frequency correction (AFC)** -- SSB mistuning shifts all tones
   by the same amount. The decoder measures the shift on the 1900 Hz leader
   in the VIS header and corrects offsets up to about ±170 Hz.

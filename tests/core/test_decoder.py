@@ -875,3 +875,70 @@ def test_back_to_back_images_in_one_feed_both_decode(chunk: int | None) -> None:
     assert len(completes) == 2
     second = np.asarray(completes[1].image, dtype=float)
     assert np.abs(second - np.array([30, 200, 90])).mean() < 10
+
+
+# === Sync start: images whose VIS was missed ===
+
+
+def _colour_blocks(width: int, height: int) -> Image.Image:
+    """Colourful blocks, so swapped Robot 36 chroma would show."""
+    rng = np.random.default_rng(4)
+    small = rng.integers(0, 256, size=(height // 8, width // 8, 3)).astype(np.uint8)
+    return Image.fromarray(small).resize((width, height), Image.NEAREST)
+
+
+def _live_events(audio: np.ndarray, **kwargs: object) -> list:
+    dec = Decoder(48_000, **kwargs)  # type: ignore[arg-type]
+    events = []
+    for i in range(0, audio.size, 4800):
+        events.extend(dec.feed(audio[i : i + 4800]))
+    return events
+
+
+def test_live_decoder_sync_start_mid_image() -> None:
+    """Tuning in 10 s into a Robot 36 image at 5 dB SNR: no VIS, but
+    with ``sync_start`` the decoder recognises the mode from the line
+    sync and paints the rest of the image from the top. Its rows are the
+    source's rows from where it joined (an even line, so the chroma is
+    not swapped), and as clean as a decode that saw the VIS."""
+    fs = 48_000
+    spec = MODE_TABLE[Mode.ROBOT_36]
+    original = _colour_blocks(spec.width, spec.height)
+    clean = _to_float(encode(original, Mode.ROBOT_36, sample_rate=fs))
+    noisy = _hf_noise(np.concatenate([clean, np.zeros(fs)]), 5.0)
+    vis_end = int(0.910 * fs)
+    joined = noisy[vis_end + 10 * fs :]
+
+    assert not [e for e in _live_events(joined) if isinstance(e, ImageStarted)]
+
+    events = _live_events(joined, sync_start=True)
+    started = [e for e in events if isinstance(e, ImageStarted)]
+    assert len(started) == 1 and started[0].mode == Mode.ROBOT_36
+    partial = np.asarray(
+        [e for e in events if isinstance(e, ImageProgress)][-1].image, dtype=float
+    )
+    ref = np.asarray(original, dtype=float)
+    full = decode_wav(noisy, fs)
+    assert full is not None
+    # The detector waits ~2 s for enough lines and starts at the first
+    # line of its 12 s history: line 67 or 68 of the source (10 s / 150 ms).
+    errs = {
+        row: float(np.abs(partial[:40] - ref[row : row + 40]).mean()) for row in range(60, 76)
+    }
+    row = min(errs, key=errs.get)
+    assert row % 2 == 0
+    full_rows = np.asarray(full.image, dtype=float)[row : row + 40]
+    vis_err = float(np.abs(full_rows - ref[row : row + 40]).mean())
+    assert errs[row] < vis_err + 5.0
+
+
+def test_decode_wav_without_vis_uses_line_sync() -> None:
+    """A recording whose VIS header is missing still decodes."""
+    fs = 48_000
+    original = _make_gradient(320, 240)
+    clean = _to_float(encode(original, Mode.ROBOT_36, sample_rate=fs))
+    headless = np.concatenate([np.zeros(fs), clean[int(0.910 * fs) :], np.zeros(fs)])
+    result = decode_wav(_hf_noise(headless, 10.0), fs)
+    assert result is not None
+    assert result.mode == Mode.ROBOT_36
+    assert _mean_abs_luma_error(result.image, original) < 15.0

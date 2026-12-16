@@ -1062,10 +1062,11 @@ class SettingsDialog(QDialog):
 
         self._weak_signal_check = QCheckBox("Weak-signal mode")
         self._weak_signal_check.setToolTip(
-            "Relaxes VIS leader detection threshold (40% → 25%) and minimum\n"
-            "start-bit duration (20 ms → 15 ms). Use when a signal is audible\n"
-            "in the static but VIS isn't triggering. Trade-off: slightly more\n"
-            "false-positive VIS detections, which reset cleanly to IDLE."
+            "Accept weaker VIS headers in heavy noise. Occasional false VIS\n"
+            "detections clear automatically. If you tune in late or miss the\n"
+            "header in a fade, reception starts from line sync.\n"
+            "Other audio can sometimes trigger a false start. When the signal\n"
+            "stops, the no-progress timeout ends reception of the partial image."
         )
         self._weak_signal_check.setChecked(self._config.rx_weak_signal_mode)
         rx_layout.addRow(self._weak_signal_check)

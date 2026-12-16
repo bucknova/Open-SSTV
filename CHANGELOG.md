@@ -15,6 +15,11 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Signals up to about ±170 Hz off frequency decode as well as signals on
   frequency. Without AFC, a 60 Hz error in either direction visibly changed
   colors and brightness, and errors of 100 Hz or more prevented VIS detection.
+- **Sync start lets you join an image in progress.**
+  With Weak-signal mode on, you can receive the remaining lines even if
+  a fade obscures the VIS header. In synthetic tests with added white noise,
+  sync start worked at 0 and −3 dB SNR (2500 Hz bandwidth) for every
+  distinct line timing. Ten minutes of white noise produced no false starts.
 
 ### Changed
 
@@ -28,8 +33,13 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Scan lines stay aligned down to about −1 dB SNR.** Images are cleaner
   at 5–10 dB SNR (2500 Hz bandwidth). At 10 dB, PD 120 images went from
   severe tearing to clean scans.
-- **VIS detection is more reliable in noise.** The receiver misses fewer
-  headers and misreads fewer mode codes.
+- **VIS headers decode at lower SNR in live and WAV reception.**
+  In synthetic tests with added white noise at 0, −3, and −6 dB SNR
+  (2500 Hz bandwidth), correct decodes rose from 38, 12, and 3 out of 40,
+  respectively, to 40 out of 40 at each level. At −9 dB, about two thirds
+  decoded correctly, even with a tuning error of ±150 Hz. Tests found
+  no false headers in 25,000 three-second samples of image audio across
+  all 22 modes or in eight minutes of noise.
 - **Short fades (QSB) no longer cut reception short.** A fade could stall
   decoding long enough to trigger the default 5 s timeout. Timing now
   continues through the fade, keeping later lines aligned.

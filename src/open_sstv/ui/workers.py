@@ -1894,6 +1894,9 @@ class RxWorker(QObject):
             sample_rate,
             weak_signal=weak_signal,
             incremental_decode=incremental_decode,
+            # Weak-signal mode also starts images whose VIS was missed,
+            # from their line sync (``sync_detect``).
+            sync_start=weak_signal,
         )
         self._decoder.set_cancel_event(self._cancel_event)
         self._scratch: list[NDArray[np.float64]] = []
@@ -2089,6 +2092,7 @@ class RxWorker(QObject):
             self._sample_rate,
             weak_signal=self._weak_signal,
             incremental_decode=self._incremental_decode,
+            sync_start=self._weak_signal,
         )
         self._decoder.set_cancel_event(self._cancel_event)
         # OP2-16: discard pre-change audio so the new decoder doesn't see

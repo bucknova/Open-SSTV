@@ -340,3 +340,43 @@ def test_detect_vis_afc_clean_header_reads_high_snr() -> None:
     audio = _bandpassed(np.concatenate([_synthesize_vis(0x2C), np.zeros(4800)]))
     got = detect_vis_afc(audio, 48_000)
     assert got is not None and got.snr_db > 40.0
+
+
+# === Matched header search (weak signals) ===
+
+
+@pytest.mark.parametrize(
+    ("snr_db", "offset", "seed"),
+    [(-3.0, 0.0, 1), (-6.0, 0.0, 2), (-6.0, 120.0, 3), (-6.0, -100.0, 4)],
+)
+def test_detect_vis_afc_decodes_headers_below_zero_db(
+    snr_db: float, offset: float, seed: int
+) -> None:
+    """The frequency-run detector loses the header below ~0 dB (2500 Hz);
+    the matched search, which scores tone energies against the whole
+    header, still decodes it at −6 dB, mistuned or not."""
+    clean = np.concatenate([np.zeros(24_000), _synthesize_vis(0x2C), np.zeros(24_000)])
+    var = 0.5 / 10 ** (snr_db / 10) * 24_000 / 2500  # unit-amplitude tones
+    rng = np.random.default_rng(seed)
+    noisy = _mistuned(clean, offset) + rng.normal(0, np.sqrt(var), clean.size)
+    got = detect_vis_afc(_bandpassed(noisy), 48_000)
+    assert got is not None
+    assert got.code == 0x2C
+    assert got.offset_hz == pytest.approx(offset, abs=5.0)
+    vis_end = 24_000 + _synthesize_vis(0x2C).size
+    assert abs(got.end - vis_end) < 0.002 * 48_000
+
+
+def test_detect_vis_afc_ignores_image_content() -> None:
+    """Flat areas of an image are steady tones that pass the leader gate;
+    the header template (start, stop and FSK bits) must reject them.
+    Sliding 3 s windows over a PD 120 image, whose flat test content
+    once produced spurious VIS hits, must find no header."""
+    spec = MODE_TABLE[Mode.PD_120]
+    rng = np.random.default_rng(9)
+    blocks = rng.integers(0, 256, size=(spec.height // 31, spec.width // 32, 3))
+    img = Image.fromarray(blocks.astype(np.uint8)).resize((spec.width, spec.height))
+    audio = encode(img, Mode.PD_120, sample_rate=48_000).astype(np.float64) / 32768.0
+    body = _bandpassed(audio[int(0.95 * 48_000) :])
+    for start in range(0, body.size - 3 * 48_000, 48_000):
+        assert detect_vis_afc(body[start : start + 3 * 48_000], 48_000) is None

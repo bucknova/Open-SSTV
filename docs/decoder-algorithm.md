@@ -20,9 +20,13 @@ sstv_bandpass            (dsp_utils: zero-phase 1000–2500 Hz Butterworth;
 detect_vis_afc           (vis: 1900 Hz leader → 1200 Hz start bit
         │                     → 7 data bits + parity at 1100/1300 Hz
         │                     → stop bit. Tries the header on frequency,
-        │                     then at ±70 / ±140 Hz; measures the tuning
-        │                     error and SNR on the leader →
-        │                     VisResult.offset_hz, .snr_db)
+        │                     then at ±70 / ±140 Hz, then the matched
+        │                     header search; measures the tuning error and
+        │                     SNR on the leader → VisResult.offset_hz,
+        │                     .snr_db)
+        │
+        │  no header? detect_line_sync (sync_detect: mode, first line,
+        │             offset and SNR from the line sync alone)
         ▼
 mode dispatch            (lookup in core.modes.MODE_TABLE)
         │
@@ -84,6 +88,91 @@ at ±140 Hz.
 Downstream, the offset re-centres the bandpass, shifts the sync matched
 filter's tones, and moves the pixel demodulator's mixing frequency, so
 pixels are sampled on nominal tones.
+
+## Weak-signal VIS: the matched header search
+
+The run detector above thresholds the per-sample frequency track, and
+below about 0 dB SNR (2500 Hz) noise breaks the runs up: it decoded 38 of
+40 headers at 0 dB, 12 at −3 dB and 3 at −6 dB. The header carries far
+more energy than that suggests (600 ms of one tone, then ten 30 ms FSK
+symbols), so when the run detector finds nothing, ``vis._matched_scan``
+looks for it by tone energy instead:
+
+1. **Leader candidates.** Power spectra of 100 ms frames every 20 ms are
+   summed over 380 ms windows. A window whose strongest bin within
+   ±180 Hz of 1900 Hz holds at least 12 % of the 1000–2500 Hz energy is a
+   candidate; noise peaks at ~8 %, a leader at −12 dB is ~15 %. The peak
+   gives the tuning offset to a few Hz. Flat image areas also pass this
+   gate, so it only nominates.
+2. **Alignment.** For each candidate stretch, the start-bit time is found
+   by template matching: every 30 ms segment of the header (ten leader
+   segments, start bit, eight data/parity bits, stop bit) is scored by
+   the share of its energy at the expected tone, from running sums, and
+   the four parts are averaged. A 1 ms grid, then single samples.
+3. **Acceptance** (``_accept_header``). The leader, start and stop bits
+   and the data bits must each carry their tone (at least 10–12 % of the
+   segment's energy, every bit at least 3 %), start and stop must be
+   1200 Hz rather than another header tone, and the bits must pass even
+   parity. Real headers at −9 dB score ~0.2 on every part; across 25,000
+   three-second windows of image content in all 22 modes, the worst
+   candidate reached 0.06 on the data bits.
+
+The same check confirms every header the run detector reports
+(``_header_confirmed``). Near 0 dB the run detector sometimes locked onto
+noise ahead of the leader, or slipped a bit late and read the wrong code,
+and returned that before the matched search ran. A confirmed header takes
+the template's bits, and the template's timing when the two disagree by
+more than 1 ms; a clean header keeps the run detector's exact end.
+
+Headers now decode reliably to −6 dB (40 of 40) and about two times in
+three at −9 dB, on frequency or ±150 Hz off; no false headers were
+found in image content or eight minutes of noise. The search adds about
+15 ms per call on image content, none on noise.
+
+## Sync start: images without a VIS
+
+A receiver that tunes in mid-transmission, or loses the header to a
+fade, still hears the line sync. ``sync_detect.detect_line_sync``
+recognises the mode from it:
+
+1. The bandpassed audio is decimated to 6 kHz and the sync matched filter
+   (the line tracker's: 1200 Hz for the sync length, then 1500 Hz for the
+   porch) is evaluated for every distinct sync/porch shape, at tuning
+   offsets 0 and ±100 Hz, and max-pooled to 1 ms.
+2. For each mode the score track is **folded** at its line period: the
+   score at phase φ + k·P is averaged over every line k. Sync pulses add
+   up at one phase; noise and image content average out. The period is
+   searched over ±0.3 % for sound-card clock error.
+3. A fold must peak 12 robust standard deviations above its median (noise
+   alone stays under 6). Of the modes that clear it, the highest peak in
+   score units wins, so a harmonic period or a near-miss sync shape, which
+   lines up only some pulses or part of each, loses to the right one.
+   Scottie DX's period is 7 × Robot 36's; a mode at a whole sub-multiple of
+   the winner's period that keeps 70 % of its contrast is taken as the
+   real fundamental.
+4. The phase is refined at the full sample rate, the tuning offset and SNR
+   are measured on the averaged spectra of the sync pulses (each a clean
+   1200 Hz tone, like the leader), and the first line is the earliest one
+   whose sync is actually present, so the noise before a transmission is
+   not decoded as image. Robot 36 lines alternate Cr and Cb chroma; the
+   separator tone after the luma scan (1500 Hz even, 2300 Hz odd) decides
+   which lines are even.
+
+Modes that share sync shape and line period (Martin M1/M3, M2/M4, Scottie
+S1/S3, S2/S4) cannot be told apart; the taller mode is chosen.
+
+The live decoder keeps the last 12 s of idle audio (enough for nine lines
+of Scottie DX, the slowest mode) and runs the detector every 2 s when
+``Decoder(sync_start=True)``, which the receive worker sets in weak-signal
+mode. On a lock the image starts at the first line found, as if a VIS had
+just ended there, and fills from the top; the RX watchdog ends it when the
+transmission stops. It costs about 80 ms per run. ``decode_wav`` always
+falls back to it when there is no header, scanning 12 s windows, but
+still returns ``None`` if fewer lines than the mode's height remain.
+
+On synthetic tests every mode is recognised at 0 and −3 dB, on frequency
+or 120 Hz off; images joined mid-transmission match the quality of a
+VIS-started decode of the same lines.
 
 ## Pixel demodulator
 
