@@ -99,21 +99,21 @@ _SIGMA_FLOOR: float = 1.5
 #: agree with each other.
 CONFIDENT_CONTRAST: float = 0.45
 
-#: An observation "hits" the grid when its peak lands within this many
-#: seconds of the prediction made before it was observed. With a signal
-#: present 20–90 % of lines hit (down to −3 dB SNR); on noise alone the
-#: peak falls anywhere in a ~500-sample window, so ~2–7 % do.
-_HIT_RADIUS_S: float = 0.00025
-
 #: Signal-loss rule (``signal_lost``): over the last
-#: ``max(_LOST_MIN_LINES, _LOST_MIN_S / line period)`` observations, at
-#: most this fraction (and at least one) hit the grid. Noise alone hits
-#: ~6 % of the time; a real signal hits 25–50 % even at −3 dB SNR.
-#: Deliberately late: a false "lost" truncates a real image, a missed one
-#: only paints noise rows.
+#: ``max(_LOST_MIN_LINES, _LOST_MIN_S / line period)`` lines, the median
+#: distance of each sync peak from the current fit, as a fraction of the
+#: half-width it was searched in, exceeds ``_LOST_MEDIAN_FRAC``. Noise
+#: lands anywhere in the window (median ~0.5); a tracked signal measured
+#: at most 0.23 on a colour photo at −6 dB SNR in Martin, Scottie,
+#: Robot 36 and PD. At 0.45 the median only crosses once ~90 % of the
+#: window is noise (0.5 / (1 − 0.45)), so a fade of most of 10 s is
+#: still bridged. Scale-free on purpose: a fixed 0.25 ms "hit" radius
+#: (the old rule) was narrower than the peak jitter of Scottie's 9 ms
+#: sync at −3 dB and ended real images early. Deliberately late: a false
+#: "lost" truncates a real image, a missed one only paints noise rows.
 _LOST_MIN_LINES: int = 24
 _LOST_MIN_S: float = 10.0
-_LOST_HIT_FRAC: float = 0.10
+_LOST_MEDIAN_FRAC: float = 0.45
 
 #: Consecutive confident observations that agree with each other but sit
 #: this many robust sigmas (and at least ``_STEP_MIN_S``) off the current
@@ -245,8 +245,9 @@ class LineTracker:
         self._y: list[float] = []
         self._q: list[float] = []
         self._sigma: float = _SIGMA_FLOOR
-        self._hit_radius = _HIT_RADIUS_S * fs
-        self._hits: list[bool] = []
+        # Per observed line: (k, peak position, search half-width when it
+        # was searched); None for a skipped line.
+        self._recent: list[tuple[int, float, float] | None] = []
         self._lost_window = max(
             _LOST_MIN_LINES, int(np.ceil(_LOST_MIN_S * fs / self._p))
         )
@@ -282,10 +283,28 @@ class LineTracker:
         fade but the end of the transmission (see ``_LOST_*``).
         """
         n = self._lost_window
-        if len(self._hits) < n:
+        if len(self._recent) < n:
             return False
-        hits = sum(self._hits[-n:])
-        return hits <= max(1, int(_LOST_HIT_FRAC * n))
+        # Judged against the current fit, not the prediction each line had
+        # when it arrived: at 0 dB the first lines can pull an unsettled
+        # fit around for a dozen lines, and those real syncs counted as
+        # misses used to declare a Martin image lost at line 24.
+        return self.lost_statistic() > _LOST_MEDIAN_FRAC
+
+    def lost_statistic(self) -> float:
+        """Median, over the last ``_lost_window`` lines, of each peak's
+        distance from the current fit as a fraction of the half-width it
+        was searched in (a skipped line counts as 1). Noise lands
+        anywhere in the window (~0.5); a tracked sync sits near the fit
+        (~0.1 at −3 dB SNR). NaN until the window has filled."""
+        n = self._lost_window
+        if len(self._recent) < n:
+            return float("nan")
+        r = [
+            1.0 if obs is None else min(1.0, abs(obs[1] - self.position(obs[0])) / obs[2])
+            for obs in self._recent[-n:]
+        ]
+        return float(np.median(r))
 
     def search_window(self, k: int) -> tuple[float, float]:
         """``(lo, hi)`` sample range to search for line ``k``'s sync."""
@@ -307,7 +326,8 @@ class LineTracker:
 
     def observe(self, k: int, pos: float, contrast: float) -> None:
         """Record line ``k``'s matched-filter peak and refit."""
-        self._hits.append(abs(pos - self.position(k)) <= self._hit_radius)
+        lo, hi = self.search_window(k)
+        self._recent.append((int(k), float(pos), max(1.0, (hi - lo) / 2.0)))
         self._k.append(int(k))
         self._y.append(float(pos))
         self._q.append(float(contrast))
@@ -318,7 +338,7 @@ class LineTracker:
         """Line ``k`` could not be searched (its audio is gone): count it
         as a miss for ``signal_lost`` and keep the fit as it is."""
         del k
-        self._hits.append(False)
+        self._recent.append(None)
 
     def _seg_obs(
         self, seg: _Segment, end: int | None = None

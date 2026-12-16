@@ -160,8 +160,9 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history. &nbsp;|&nbsp;
   filter. The width adjusts automatically, narrow for weak signals and
   wide for strong signals. Sync detection is unchanged.
 - **Sync start** -- if you tune in late or miss the VIS header in noise,
-  enable Weak-signal mode under Settings → Audio → Receive. After a few
-  seconds, the remaining lines appear from the top down. The interval
+  enable Weak-signal mode under Settings → Audio → Receive. About 10
+  seconds later the image appears, starting with the lines received in
+  that time, and fills from the top down. The interval
   between sync pulses gives the mode, and the pulses also provide tuning
   and SNR estimates. For Martin M1/M3, M2/M4, Scottie S1/S3, and S2/S4,
   both modes in each pair have the same timing, so reception defaults to

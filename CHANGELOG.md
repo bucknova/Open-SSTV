@@ -17,9 +17,11 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   colors and brightness, and errors of 100 Hz or more prevented VIS detection.
 - **Sync start lets you join an image in progress.**
   With Weak-signal mode on, you can receive the remaining lines even if
-  a fade obscures the VIS header. In synthetic tests with added white noise,
-  sync start worked at 0 and −3 dB SNR (2500 Hz bandwidth) for every
-  distinct line timing. Ten minutes of white noise produced no false starts.
+  a fade obscures the VIS header. The image appears about 10 s after you
+  tune in, starting with the lines received in that time. In 488 synthetic
+  tests (all 22 modes, 20 to −3 dB SNR in a 2500 Hz bandwidth, on frequency
+  and 90 Hz off), it chose the right mode every time; ten minutes of white
+  noise produced no false starts.
 
 ### Changed
 

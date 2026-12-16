@@ -21,12 +21,12 @@ Algorithm
    phase ``φ``. Sync pulses add up at one phase; noise and image content
    average out. The period is searched over ±0.3 % so a sound-card
    clock error (slant) does not smear the fold.
-3. A mode's fold must peak ``MIN_FOLD_Z`` robust standard deviations
-   above its median; of those that do, the highest peak (contrast, in
-   score units) wins, unless a mode at a whole sub-multiple of its
-   period scores nearly as well (Robot 36 against Scottie DX, whose
-   period is 7 × 150 ms). The winner's peak phase and period give every
-   line's sync, refined at the full sample rate.
+3. The mode whose fold peaks highest (contrast, in score units) wins,
+   unless a mode at a whole sub-multiple of its period scores nearly
+   as well (Robot 36 against Scottie DX, whose period is 7 × 150 ms).
+   The winner is accepted once its fold peaks ``MIN_FOLD_Z`` robust
+   standard deviations above its median; its peak phase and period give
+   every line's sync, refined at the full sample rate.
 4. The first line is the earliest one whose sync is actually present
    (``_first_line``), so audio before the transmission is not decoded
    as image. For Robot 36, whose lines alternate Cr and Cb chroma, the
@@ -66,10 +66,10 @@ _DETECT_FS: int = 6000
 #: Fewest lines that must fit in the buffer before a mode is considered.
 MIN_LINES: int = 8
 
-#: Fold peak needed to accept a mode, in robust standard deviations
-#: above the fold's median. Noise alone peaks around 5–6 (the maximum
-#: over every mode, period, offset and phase tried).
-MIN_FOLD_Z: float = 12.0
+#: Fold peak needed to accept the best mode, in robust standard
+#: deviations above the fold's median. Noise alone peaks around 4–6 (the
+#: maximum over every mode, period, offset and phase tried).
+MIN_FOLD_Z: float = 8.0
 
 #: Line-period search, as a fraction of the nominal period.
 _PERIOD_SPAN: float = 0.003
@@ -77,9 +77,14 @@ _PERIOD_STEPS: int = 13
 
 #: Tuning offsets tried (Hz): a 4.9 ms Martin sync loses ~70 % of its
 #: matched-filter energy at 120 Hz off, so on-frequency alone is not
-#: enough for a mistuned signal. 100 Hz steps leave at most 50 Hz
-#: (~20 % loss) anywhere in the AFC range.
-_OFFSETS_HZ: tuple[float, ...] = (0.0, 100.0, -100.0)
+#: enough for a mistuned signal. 60 Hz steps leave at most 30 Hz off
+#: anywhere in ±150 Hz: under ~25 % loss even for a 9 ms Scottie sync
+#: (at 40 Hz off it lost enough to fall behind a wrong mode).
+_OFFSETS_HZ: tuple[float, ...] = (0.0, 60.0, -60.0, 120.0, -120.0)
+
+#: Longest stretch of a sync pulse correlated coherently (see
+#: ``_ScoreBank.track``).
+_SYNC_CHUNK_MS: float = 5.0
 
 #: Harmonic check: a mode whose period is within this fraction of
 #: 1/m of the winner's (m ≥ 2), and whose fold keeps this share of the
@@ -154,7 +159,16 @@ class _ScoreBank:
         n = size - ts - tp + 1
         if n > 0:
             i = np.arange(n)
-            a = np.abs(self._sync[i + ts] - self._sync[i]) ** 2 / ts
+            # Long syncs are correlated in chunks of at most
+            # ``_SYNC_CHUNK_MS`` whose energies add: the same score for a
+            # clean tone, but a 30 Hz tuning error (half a trial step)
+            # costs ~7 % instead of ~75 % over PD's 20 ms pulse, where
+            # it let Scottie DX's shorter template win on PD 90 audio.
+            chunks = max(1, int(np.ceil(sync_ms / _SYNC_CHUNK_MS)))
+            edges = np.round(np.linspace(0, ts, chunks + 1)).astype(int)
+            a = np.zeros(n)
+            for c0, c1 in zip(edges[:-1], edges[1:], strict=True):
+                a += np.abs(self._sync[i + c1] - self._sync[i + c0]) ** 2 / (c1 - c0)
             b = np.abs(self._porch[i + ts + tp] - self._porch[i + ts]) ** 2 / tp
             e = self._energy[i + ts + tp] - self._energy[i]
             with np.errstate(divide="ignore", invalid="ignore"):
@@ -192,13 +206,13 @@ def detect_line_sync(
 ) -> SyncLock | None:
     """Recognise an SSTV mode from the sync pulses in ``filtered``.
 
-    ``filtered`` must be ``dsp_utils.sstv_bandpass`` output. Only modes
-    with at least ``min_lines`` lines in the buffer are tried. Among the
-    modes whose fold clears ``MIN_FOLD_Z``, the one with the highest
-    contrast wins: the right sync shape at the right period lines up
-    every pulse, while a harmonic period or a near-miss shape catches
-    only some of them, or only part of each. Returns ``None`` when no
-    mode clears the bar.
+    ``filtered`` must be ``dsp_utils.sstv_bandpass`` output, long enough
+    for ``min_lines`` + 1 lines of the slowest mode (9.5 s for Scottie DX
+    at the default); a shorter buffer returns ``None``. The mode
+    with the highest fold contrast wins: the right sync shape at the
+    right period lines up every pulse, while a harmonic period or a
+    near-miss shape catches only some of them, or only part of each.
+    Returns ``None`` until the winner's fold clears ``MIN_FOLD_Z``.
     """
     arr = np.asarray(filtered, dtype=np.float64)
     if arr.ndim != 1 or fs < 1000 or arr.size == 0:
@@ -206,10 +220,13 @@ def detect_line_sync(
     g = gcd(int(fs), _DETECT_FS)
     dec = signal.resample_poly(arr, _DETECT_FS // g, int(fs) // g)
     total_ms = dec.size * 1000.0 / _DETECT_FS
-    candidates = [
-        s for s in _candidate_modes() if total_ms >= (min_lines + 1) * s.line_time_ms
-    ]
-    if not candidates:
+    candidates = _candidate_modes()
+    # Every mode must be in the running: with a short buffer the slow
+    # modes (Scottie DX, PD 240/290, Pasokon P7) have too few lines to
+    # fold, and a faster mode that half-fits their image wins instead
+    # (Pasokon P7 read as P3, whose period is exactly half). The decoder
+    # keeps this much history, so waiting costs no lines.
+    if total_ms < (min_lines + 1) * max(s.line_time_ms for s in candidates):
         return None
     analytic = signal.hilbert(dec)
     banks = {off: _ScoreBank(analytic, _DETECT_FS, off) for off in _OFFSETS_HZ}
@@ -242,15 +259,26 @@ def detect_line_sync(
             z, contrast, phase = _fold_stats(_fold(tr, period, n_lines))
             if mode_best is None or contrast > mode_best[1]:
                 mode_best = (z, contrast, spec, off, period, phase, n_lines)
-        if mode_best is not None and mode_best[0] >= MIN_FOLD_Z:
+        if mode_best is not None:
             found.append(mode_best)
     if not found:
         return None
+    # The highest contrast picks the mode; z only decides whether it is
+    # real yet. Gating first and picking second let a lower-contrast
+    # mode win while the right one was still short of the bar: on a
+    # strong Scottie S1, image structure in its own fold held z at 11
+    # (contrast 0.60) while Wraase SC2-180 passed at z 23 (contrast
+    # 0.28). If the best mode is not yet clear, wait for more lines.
     best = max(found, key=lambda f: f[1])
+    if best[0] < MIN_FOLD_Z:
+        return None
     # A period that is a whole multiple of another mode's (Scottie DX is
     # 7 × Robot 36) folds the shorter mode's pulses just as well. The
     # real fundamental keeps most of the contrast at its own period; a
     # long-period signal folded at a sub-multiple keeps only 1/m of it.
+    # The winner has already cleared the z bar, so the fundamental need
+    # not: its own fold carries more image structure (a colour photo held
+    # Robot 36 just under it while Scottie DX cleared it).
     for cand in sorted(found, key=lambda f: f[4]):
         ratio = best[4] / cand[4]
         m = round(ratio)

@@ -138,15 +138,22 @@ recognises the mode from it:
 1. The bandpassed audio is decimated to 6 kHz and the sync matched filter
    (the line tracker's: 1200 Hz for the sync length, then 1500 Hz for the
    porch) is evaluated for every distinct sync/porch shape, at tuning
-   offsets 0 and ±100 Hz, and max-pooled to 1 ms.
+   offsets 0, ±60 and ±120 Hz, and max-pooled to 1 ms. Syncs longer than
+   5 ms are correlated in 5 ms chunks whose energies add, so a long PD
+   pulse tolerates the up-to-30 Hz offset error between trials.
 2. For each mode the score track is **folded** at its line period: the
    score at phase φ + k·P is averaged over every line k. Sync pulses add
    up at one phase; noise and image content average out. The period is
    searched over ±0.3 % for sound-card clock error.
-3. A fold must peak 12 robust standard deviations above its median (noise
-   alone stays under 6). Of the modes that clear it, the highest peak in
-   score units wins, so a harmonic period or a near-miss sync shape, which
-   lines up only some pulses or part of each, loses to the right one.
+3. The highest fold peak in score units (contrast) wins, so a harmonic
+   period or a near-miss sync shape, which lines up only some pulses or
+   part of each, loses to the right one. The winner is accepted once its
+   fold peaks 8 robust standard deviations above its median (noise alone
+   stays under 6); until then the detector waits rather than settling for
+   a mode that is already clear but scores lower. The buffer must hold
+   nine lines of the slowest mode (9.5 s), so every mode competes: on a
+   shorter one, Pasokon P7 read as P3 (half its period) and PD 240 as
+   Scottie S1.
    Scottie DX's period is 7 × Robot 36's; a mode at a whole sub-multiple of
    the winner's period that keeps 70 % of its contrast is taken as the
    real fundamental.
@@ -162,7 +169,8 @@ Modes that share sync shape and line period (Martin M1/M3, M2/M4, Scottie
 S1/S3, S2/S4) cannot be told apart; the taller mode is chosen.
 
 The live decoder keeps the last 12 s of idle audio (enough for nine lines
-of Scottie DX, the slowest mode) and runs the detector every 2 s when
+of Scottie DX, the slowest mode) and runs the detector every 2 s, once
+it holds 9.5 s, when
 ``Decoder(sync_start=True)``, which the receive worker sets in weak-signal
 mode. On a lock the image starts at the first line found, as if a VIS had
 just ended there, and fills from the top; the RX watchdog ends it when the
@@ -170,9 +178,11 @@ transmission stops. It costs about 80 ms per run. ``decode_wav`` always
 falls back to it when there is no header, scanning 12 s windows, but
 still returns ``None`` if fewer lines than the mode's height remain.
 
-On synthetic tests every mode is recognised at 0 and −3 dB, on frequency
-or 120 Hz off; images joined mid-transmission match the quality of a
-VIS-started decode of the same lines.
+On synthetic tests the right mode was chosen in all 488 cases (all 22
+modes, three join points, 20 to −3 dB SNR, on frequency and 90 Hz off),
+and 200 twelve-second noise windows produced no lock; images joined
+mid-transmission match the quality of a VIS-started decode of the same
+lines.
 
 ## Pixel demodulator
 
@@ -217,10 +227,16 @@ and refits with Tukey-biweight IRLS weighted by peak contrast, so noise
 peaks get no weight. For the first 8 lines the slope is pinned to nominal
 and only the intercept, a weighted median, is fitted. Fades are bridged
 on the prediction. Five agreeing, confident outliers start a new segment
-(a timing step from an audio dropout). When almost no peaks have landed
-on the grid for ~10 s, ``signal_lost`` reports that the transmission has
-ended, and the live decoder stops producing rows so the RX watchdog keeps
-the partial image.
+(a timing step from an audio dropout). ``signal_lost`` reports that the
+transmission has ended when, over the last ~10 s of lines, the median
+peak sits more than 45 % of its search half-width from the current fit
+(noise lands anywhere, median ~50 %; a tracked signal stays under ~25 %
+even at −6 dB). The live decoder then stops producing rows so the RX
+watchdog keeps the partial image. Being judged against the current fit
+and scale-free matters: a fixed 0.25 ms "hit" radius, measured against
+each line's prediction at the time, ended a 0 dB Martin image at line 24
+while the fit was still settling and a −3 dB Scottie image at line 152,
+where its 9 ms sync jitters by more than that.
 
 The batch decoder (``decode_wav``) additionally re-searches every line in
 a narrow window around the final fit and refits. Measured against the

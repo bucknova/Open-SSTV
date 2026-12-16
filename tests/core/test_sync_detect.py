@@ -54,6 +54,10 @@ def _degrade(x: np.ndarray, snr_db: float, offset_hz: float, seed: int = 1) -> n
         (Mode.PD_120, 120.0),
         (Mode.SCOTTIE_DX, -30.0),
         (Mode.PASOKON_P3, 40.0),
+        # Long syncs, mistuned between offset trials: PD 90 was read as
+        # Scottie DX (3/2 its period), Pasokon P7 as P3 (half its period).
+        (Mode.PD_90, 90.0),
+        (Mode.PASOKON_P7, 90.0),
     ],
 )
 def test_recognises_mode_mid_transmission(mode: Mode, offset: float) -> None:
@@ -99,7 +103,7 @@ def test_robot36_starts_on_an_even_line() -> None:
     period = syncs[1] - syncs[0]
     for skip in (40, 41):  # start the buffer just before an even, then odd line
         start = int(syncs[skip] - 0.3 * period)
-        noisy = _degrade(audio, 5.0, 0.0)[start : start + 6 * FS]
+        noisy = _degrade(audio, 5.0, 0.0)[start : start + 12 * FS]
         lock = detect_line_sync(sstv_bandpass(noisy, FS), FS)
         assert lock is not None and lock.mode == Mode.ROBOT_36
         line = round((lock.first_sync + start - syncs[0]) / period)
@@ -113,10 +117,18 @@ def test_noise_is_not_a_mode() -> None:
         assert detect_line_sync(noise, FS) is None
 
 
-def test_too_short_for_any_mode() -> None:
+def test_waits_until_every_mode_can_compete() -> None:
+    """Below nine lines of the slowest mode (Scottie DX, 9.5 s) there is
+    no lock, even on a clean signal: the slow modes could not be folded
+    yet, and a faster mode that half-fits their image would win."""
     audio, syncs = _signal(Mode.ROBOT_36)
     start = int(syncs[10])
-    assert detect_line_sync(sstv_bandpass(audio[start : start + FS], FS), FS) is None
+    for seconds in (1, 6, 9):
+        clip = audio[start : start + seconds * FS]
+        assert detect_line_sync(sstv_bandpass(clip, FS), FS) is None
+    clip = audio[start : start + 10 * FS]
+    lock = detect_line_sync(sstv_bandpass(clip, FS), FS)
+    assert lock is not None and lock.mode == Mode.ROBOT_36
 
 
 def test_degenerate_input() -> None:

@@ -920,8 +920,8 @@ def test_live_decoder_sync_start_mid_image() -> None:
     ref = np.asarray(original, dtype=float)
     full = decode_wav(noisy, fs)
     assert full is not None
-    # The detector waits ~2 s for enough lines and starts at the first
-    # line of its 12 s history: line 67 or 68 of the source (10 s / 150 ms).
+    # The detector waits for ~10 s of history and starts at its first
+    # line: line 67 or 68 of the source (10 s / 150 ms).
     errs = {
         row: float(np.abs(partial[:40] - ref[row : row + 40]).mean()) for row in range(60, 76)
     }
