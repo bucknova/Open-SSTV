@@ -206,8 +206,8 @@ class AppConfig:
     # v0.1.13: overdrive unlocks the TX output gain slider ceiling from 100%
     # to 200%. Off by default — the typical USB-audio rig only needs ~10-15%.
     tx_output_overdrive: bool = False
-    # v0.1.13: relaxes VIS leader presence (0.40 → 0.25) and start-bit
-    # minimum duration (20 ms → 15 ms) for weak/fading signal conditions,
+    # v0.1.13: relaxes VIS leader presence (0.35 → 0.20) and start-bit
+    # minimum duration (17 ms → 15 ms) for weak/fading signal conditions,
     # and also starts images from their line sync when the VIS is missed.
     rx_weak_signal_mode: bool = False
     # v0.3.7: how many seconds without a new decoded line before the RX
