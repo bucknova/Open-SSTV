@@ -455,7 +455,7 @@ def test_detach_cancel_event() -> None:
 
 def _hf_noise(x: np.ndarray, snr_db: float, seed: int = 1) -> np.ndarray:
     """White noise at ``snr_db`` in a 2500 Hz bandwidth (HF convention —
-    ~10.8 dB harsher than a full-band figure at 48 kHz)."""
+    ~9.8 dB harsher than a full-band figure at 48 kHz)."""
     var = float(np.mean(x**2)) / 10 ** (snr_db / 10) * 24_000 / 2500
     return x + np.random.default_rng(seed).normal(0.0, np.sqrt(var), x.size)
 
@@ -599,6 +599,55 @@ def test_live_decoder_stops_when_transmission_ends() -> None:
     rows_at_cut = (half - pad.size) / fs / line_s
     # Stops within ~12 s of flywheel past the end of the signal.
     assert rows_at_cut - 2 <= last <= rows_at_cut + 12.0 / line_s + 8
+
+
+def _feed_live(audio: np.ndarray, fs: int = 48_000) -> list:
+    dec = Decoder(fs)
+    events: list = []
+    for i in range(0, audio.size, 4800):
+        events.extend(dec.feed(audio[i : i + 4800]))
+    return events
+
+
+def test_live_decoder_reacquires_after_a_timing_jump() -> None:
+    """On air, a sender's sound card replayed 100 ms of audio mid-image.
+    Every later sync arrived 100 ms late, far outside the tracker's search
+    window, so the rest of the image smeared and then stopped. The
+    tracker now finds the syncs again within a few lines."""
+    fs = 48_000
+    original = _make_gradient(320, 256)
+    audio = _to_float(encode(original, Mode.MARTIN_M2, sample_rate=fs))
+    pad = np.zeros(fs // 4)
+    at = audio.size * 2 // 5
+    rep = int(0.1016 * fs)
+    jumped = np.concatenate([pad, audio[:at], audio[at - rep : at], audio[at:], pad])
+    done = [
+        e for e in _feed_live(_hf_noise(jumped, 20.0)) if isinstance(e, ImageComplete)
+    ]
+    assert len(done) == 1
+    got = np.asarray(done[0].image.convert("L"), dtype=float)
+    ref = np.asarray(original.convert("L"), dtype=float)
+    # Rows from a few lines after the jump to the end match the original.
+    assert np.abs(got[120:] - ref[120:]).mean() < 12.75
+
+
+def test_live_decoder_keeps_decoding_a_late_fade() -> None:
+    """A signal that fades out in the last fifth of the image still
+    completes: those rows are noisy but often hold the callsign. Main
+    draws them too; stopping there made our image the shorter one."""
+    fs = 48_000
+    original = _make_gradient(320, 256)
+    audio = _to_float(encode(original, Mode.MARTIN_M2, sample_rate=fs))
+    pad = np.zeros(fs // 4)
+    cut = audio.size * 4 // 5
+    faded = np.concatenate([pad, audio[:cut], np.zeros(audio.size - cut), pad])
+    done = [
+        e for e in _feed_live(_hf_noise(faded, 20.0)) if isinstance(e, ImageComplete)
+    ]
+    assert len(done) == 1
+    got = np.asarray(done[0].image.convert("L"), dtype=float)
+    ref = np.asarray(original.convert("L"), dtype=float)
+    assert np.abs(got[:200] - ref[:200]).mean() < 12.75
 
 
 def test_robot36_batch_and_live_decodes_agree() -> None:

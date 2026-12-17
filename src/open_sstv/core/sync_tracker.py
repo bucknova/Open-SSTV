@@ -27,7 +27,9 @@ two estimates.
    ``signal_lost`` flags a likely end of transmission when peaks miss
    the grid for ~10 s. Consistent, confident outliers start a new
    **segment** so the fit can follow a timing step after an audio
-   dropout or sound-card glitch.
+   dropout or sound-card glitch, or a sudden change of period from a
+   sender whose clock wanders. The tracker finds a step too large for
+   the search window from the strongest peak over a full line period.
 
 Both decoders use ``LineTracker``. The live decoder (``incremental_decoder``)
 commits each line as soon as it observes its sync. The batch decoder
@@ -113,6 +115,24 @@ _STEP_MIN_S: float = 0.0008
 #: Keep the previous fit if the period deviates from nominal by more
 #: than this fraction, beyond the expected clock mismatch.
 _MAX_SLOPE_DEV: float = 0.01
+
+#: Re-acquire after a timing jump too large for the search window, such
+#: as a sender's sound card replaying 100 ms of audio. Every observed
+#: line also reports the best peak over the full line period ending at
+#: the narrow window. When ``_JUMP_LINES`` consecutive lines put that
+#: peak outside the narrow window at the same offset (within
+#: ``_JUMP_TOL_S``), with contrast at least ``_JUMP_CONTRAST`` and
+#: ``_JUMP_MARGIN`` above the narrow peak, the next line starts a new
+#: segment at that offset. Real jumps agree to ~0.1 ms. Noise peaks land
+#: anywhere in the period: on simulated noise whose every full-period
+#: peak passed the contrast test, 1–3 false jumps occurred per 100,000
+#: lines in Robot 36, Martin M4 and Scottie S1.
+_JUMP_LINES: int = 3
+_JUMP_TOL_S: float = 0.001
+_JUMP_CONTRAST: float = 0.6
+_JUMP_MARGIN: float = 0.3
+#: Offsets are read in ``[−_JUMP_EARLY, 1 − _JUMP_EARLY)`` periods.
+_JUMP_EARLY: float = 0.25
 
 #: End of a buffer (seconds) whose score is not yet final: the
 #: bandpass (``sosfiltfilt``) and Hilbert transform both see the buffer
@@ -237,6 +257,10 @@ class LineTracker:
         self._lost_window = max(
             _LOST_MIN_LINES, int(np.ceil(_LOST_MIN_S * fs / self._p))
         )
+        self._jump_tol = _JUMP_TOL_S * fs
+        # (k, offset from the fit) of recent full-period peaks that qualify
+        # as a jump; cleared when a line breaks the run.
+        self._wide: list[tuple[int, float]] = []
 
     # --- queries ---
 
@@ -309,10 +333,29 @@ class LineTracker:
         half = min(half, 0.4 * self._p)
         return pred - half, pred + half
 
+    def wide_window(self, k: int) -> tuple[float, float]:
+        """Return one line period ending where ``search_window(k)`` ends.
+
+        A regular sync train has exactly one sync in this range, even after
+        a jump out of the narrow window.
+        """
+        _, hi = self.search_window(k)
+        return hi - self._p, hi
+
     # --- updates ---
 
-    def observe(self, k: int, pos: float, contrast: float) -> None:
-        """Record line ``k``'s matched-filter peak and refit."""
+    def observe(
+        self,
+        k: int,
+        pos: float,
+        contrast: float,
+        wide: tuple[float, float] | None = None,
+    ) -> None:
+        """Record line ``k``'s matched-filter peak and refit.
+
+        ``wide`` is the ``(position, contrast)`` peak in ``wide_window(k)``.
+        The tracker uses it to re-acquire after a timing jump.
+        """
         lo, hi = self.search_window(k)
         self._recent.append((int(k), float(pos), max(1.0, (hi - lo) / 2.0)))
         self._k.append(int(k))
@@ -320,6 +363,38 @@ class LineTracker:
         self._q.append(float(contrast))
         self._maybe_split()
         self._refit()
+        if wide is not None:
+            self._maybe_jump(k, (hi - lo) / 2.0, contrast, wide)
+
+    def _maybe_jump(
+        self, k: int, half: float, contrast: float, wide: tuple[float, float]
+    ) -> None:
+        """Start a segment once ``_JUMP_LINES`` full-period peaks agree on an offset."""
+        wpos, wq = wide
+        # A peak one period away is the same sync train, so the offset is
+        # only known modulo a period. Read it as late rather than early:
+        # the jumps seen on air were replayed audio. In Robot 36 a 100 ms
+        # replay is 0.68 of a line, and reading it as early would put
+        # every later line one row off.
+        off = (wpos - self.position(k) + _JUMP_EARLY * self._p) % self._p - (
+            _JUMP_EARLY * self._p
+        )
+        if wq < _JUMP_CONTRAST or wq < contrast + _JUMP_MARGIN or abs(off) <= half:
+            self._wide.clear()
+            return
+        if self._wide and self._wide[-1][0] != k - 1:
+            self._wide.clear()
+        self._wide.append((int(k), off))
+        if len(self._wide) < _JUMP_LINES:
+            return
+        offs = np.array([o for _, o in self._wide[-_JUMP_LINES:]])
+        if float(np.ptp(offs)) > self._jump_tol:
+            return
+        seg = self._segments[-1]
+        self._segments.append(
+            _Segment(int(k) + 1, seg.a + float(np.median(offs)), seg.b)
+        )
+        self._wide.clear()
 
     def skip(self, k: int) -> None:
         """Count unavailable audio for line ``k`` as a miss for ``signal_lost``.
@@ -339,7 +414,11 @@ class LineTracker:
         return k[sel], np.asarray(self._y)[sel], np.asarray(self._q)[sel]
 
     def _maybe_split(self) -> None:
-        """Start a new segment after ``_STEP_LINES`` agreeing outliers."""
+        """Start a new segment after ``_STEP_LINES`` agreeing outliers.
+
+        They agree on a step (the same offset) or on a new period (a
+        straight line of their own).
+        """
         seg = self._segments[-1]
         if not seg.slope_fitted or len(self._k) < _STEP_LINES:
             return
@@ -356,6 +435,22 @@ class LineTracker:
             step = float(np.median(res))
             new = _Segment(int(ks[0]), seg.a + step, seg.b)
             self._segments.append(new)
+            return
+        # A sender whose clock jumps between rates (one on air moved
+        # 3000 ppm within a few lines, several times per image) bends the
+        # sync train away from the fit. Five confident peaks on a line of
+        # their own start a segment with that period. The threshold is
+        # fixed because the fit's sigma grows while it lags.
+        lim = self._step_min
+        if not (np.all(res > lim) or np.all(res < -lim)):
+            return
+        bb, aa = np.polyfit(ks, ys, 1)
+        if abs(bb / self._p - 1.0) > _MAX_SLOPE_DEV:
+            return
+        if float(np.max(np.abs(ys - (aa + bb * ks)))) < lim:
+            self._segments.append(
+                _Segment(int(ks[0]), float(aa), float(bb), slope_fitted=True)
+            )
 
     def _refit(self, seg: _Segment | None = None, end: int | None = None) -> None:
         if seg is None:
@@ -456,7 +551,9 @@ def track_line_starts(
         if end > limit or hi < 0:
             break
         pos, q = locate_peak(final, int(np.floor(lo)), end)
-        tr.observe(k, pos, q)
+        wlo, _ = tr.wide_window(k)
+        wide = locate_peak(final, int(np.floor(wlo)), end) if wlo >= 0 else None
+        tr.observe(k, pos, q, wide)
         committed.append(tr.position(k))
     if not refine or len(committed) < _ACQUIRE_LINES:
         return [int(round(p)) for p in committed]

@@ -178,6 +178,13 @@ class IncrementalDecoderBase:
     #: Allow 128 samples (~2.7 ms at 48 kHz).
     _READY_SLACK_SAMPLES: int = 128
 
+    #: Once this fraction of the lines is in, keep decoding after
+    #: ``signal_lost``. A fade near the end then leaves noisy but often
+    #: readable rows (callsigns usually sit at the bottom) instead of a
+    #: cut-off image. Earlier, stopping lets the watchdog end a false start
+    #: or an abandoned image quickly.
+    _COAST_FRACTION: float = 0.75
+
     #: Number of image rows produced per confirmed sync pulse. Overridden
     #: to 2 by PD (which uses line-pair super-lines).
     _rows_per_sync: int = 1
@@ -366,18 +373,23 @@ class IncrementalDecoderBase:
         settle before scoring. The peak determines the tracker update.
 
         After at least ~10 s without consistent sync, stop fixing positions
-        so the RX watchdog can retain the partial image.
+        so the RX watchdog can retain the partial image, unless
+        ``_COAST_FRACTION`` of the lines are already in.
         """
+        coast_from = self._COAST_FRACTION * self._grid_len
         while len(self._committed) < self._grid_len:
-            if self._tracker.signal_lost():
-                return
             k = len(self._committed)
+            if k < coast_from and self._tracker.signal_lost():
+                return
             lo, hi = self._tracker.search_window(k)
             lo_i = int(np.floor(lo))
             hi_i = int(np.ceil(hi)) + 1
             if hi_i + self._score_tail > current_abs:
                 return
-            seg_start = max(self._buf_abs_start, lo_i - self.FILTER_MARGIN)
+            # Score a full line period so the tracker can re-acquire
+            # after a timing jump larger than the search window.
+            wlo_i = int(np.floor(self._tracker.wide_window(k)[0]))
+            seg_start = max(self._buf_abs_start, min(lo_i, wlo_i) - self.FILTER_MARGIN)
             seg_end = min(current_abs, hi_i + self._score_tail + self.FILTER_MARGIN)
             seg = self._buf[seg_start - self._buf_abs_start : seg_end - self._buf_abs_start]
             if seg.size < _MIN_BP_SAMPLES or hi_i <= seg_start:
@@ -394,7 +406,11 @@ class IncrementalDecoderBase:
                 pos, contrast = locate_peak(
                     score, lo_i - seg_start, hi_i - seg_start
                 )
-                self._tracker.observe(k, seg_start + pos, contrast)
+                wide = None
+                if wlo_i >= seg_start:
+                    wpos, wq = locate_peak(score, wlo_i - seg_start, hi_i - seg_start)
+                    wide = (seg_start + wpos, wq)
+                self._tracker.observe(k, seg_start + pos, contrast, wide)
             self._committed.append(self._tracker.position(k))
 
     def _try_decode_next(
@@ -485,7 +501,8 @@ class IncrementalDecoderBase:
         """Trim audio we no longer need.
 
         Keep ``g_lookback`` samples before the next line's sync and
-        ``FILTER_MARGIN`` before the next sync search. Both windows include
+        ``FILTER_MARGIN`` before the next full-period sync search
+        (``LineTracker.wide_window``). Both windows include
         ``FILTER_MARGIN`` for filter startup. Earlier audio can be discarded.
         """
         if self._syncs_consumed == 0:
@@ -496,7 +513,7 @@ class IncrementalDecoderBase:
             next_sync = self._tracker.position(self._syncs_consumed)
         keep_from = next_sync - self._g_lookback
         if len(self._committed) < self._grid_len:
-            lo, _ = self._tracker.search_window(len(self._committed))
+            lo, _ = self._tracker.wide_window(len(self._committed))
             keep_from = min(keep_from, lo - self.FILTER_MARGIN)
         prune_to = int(keep_from) - self._buf_abs_start
         if 0 < prune_to <= len(self._buf):

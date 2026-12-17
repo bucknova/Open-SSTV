@@ -242,11 +242,32 @@ median). The slope stays at the nominal period. Predictions bridge
 fades. Five consistent high-confidence outliers start a new segment
 after a timing step such as an audio dropout.
 
+A sender whose clock wanders can change its line period by thousands
+of ppm within a few lines. One sender on air moved between rates about
+4000 ppm apart several times per image, and the single fit fell behind
+and ended the image every ~35 lines. When five confident peaks in a row
+miss the fit on the same side by more than 0.8 ms but lie on a straight
+line of their own (within 0.8 ms), a new segment starts with that
+line's period. An age-weighted fit also followed the clock, but cost
+lines on weak images recorded on air, so it was not kept.
+
+Each line also reports the strongest peak over one full line period
+ending at its search window. A timing jump too large for the window,
+such as a sender's sound card replaying 100 ms of audio, moves the sync
+train out of reach of the narrow search. When three consecutive lines
+agree (within 1 ms) on an offset outside the window, with contrast at
+least 0.6 and 0.3 above the narrow peak, the next line starts a new
+segment at that offset. The offset is only known modulo a period. It is
+read in [−¼, ¾) of a line, with late preferred, because the jumps seen
+on air were replayed (late) audio.
+
 ``signal_lost`` checks at least 24 lines covering at least ~10 s.
 If the median peak distance from the current fit exceeds 45 % of the
 search half-width, live decoding stops producing rows and the RX
 watchdog retains the partial image. Noise gives a median near 50 %.
-Tracked signals stay below about 25 % even at −6 dB.
+Tracked signals stay below about 25 % even at −6 dB. Once three
+quarters of the lines are in, live decoding continues to the end after
+``signal_lost``. Those rows are noisy but often hold the callsign.
 
 A fixed 0.25 ms tolerance against each original prediction ended a
 0 dB Martin image at line 24 while the fit was settling. It also ended

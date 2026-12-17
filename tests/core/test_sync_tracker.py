@@ -169,6 +169,63 @@ def test_tracker_starts_new_segment_on_timing_step() -> None:
     assert abs(tr.position(200) - truth[200]) < 1.0
 
 
+def _observe_with_wide(tr: LineTracker, k: int, t: float, rng, *, q: float = 0.95) -> None:
+    """Observe line ``k`` whose true sync is at ``t``, as the decoders do:
+    the narrow peak if ``t`` is in the window, else a noise peak there,
+    plus the full-period peak (the sync, or the one a line earlier)."""
+    lo, hi = tr.search_window(k)
+    if lo <= t <= hi:
+        tr.observe(k, t, q, (t, q))
+        return
+    wlo, whi = tr.wide_window(k)
+    w = t if wlo <= t <= whi else t - _P
+    tr.observe(k, float(rng.uniform(lo, hi)), 0.05, (w, q))
+
+
+def test_tracker_reacquires_after_a_jump_outside_the_window() -> None:
+    """A sender replays 0.24 of a line: every later sync is ~1700 samples
+    late, beyond the narrow window. The full-period peaks agree, so the
+    tracker starts a new segment and locks again within a few lines."""
+    jump = 0.237 * _P
+    truth = [1000.0 + k * _P + (jump if k >= 120 else 0.0) for k in range(240)]
+    tr = LineTracker(_P, 1000.0, FS)
+    rng = np.random.default_rng(5)
+    for k, t in enumerate(truth):
+        _observe_with_wide(tr, k, t, rng)
+    assert abs(tr.position(60) - truth[60]) < 1.0
+    assert all(abs(tr.position(k) - truth[k]) < 2.0 for k in range(126, 240))
+    assert not tr.signal_lost()
+
+
+def test_tracker_ignores_full_period_noise() -> None:
+    """On pure noise the full-period peaks land anywhere: no segments."""
+    tr = LineTracker(_P, 1000.0, FS)
+    rng = np.random.default_rng(9)
+    for k in range(2000):
+        lo, hi = tr.search_window(k)
+        wlo, whi = tr.wide_window(k)
+        tr.observe(k, float(rng.uniform(lo, hi)), 0.1, (float(rng.uniform(wlo, whi)), 0.7))
+    assert len(tr._segments) == 1
+
+
+def test_tracker_follows_a_wandering_clock() -> None:
+    """One sender's line period swung 8000 ppm in 15 s. A single line
+    fit over the whole image fell behind and reported the signal lost
+    after ~35 lines; segments for the new period keep it on the syncs."""
+    p = 21429.4  # Martin M1
+    truth, t = [], 5000.0
+    for k in range(120):
+        truth.append(t)
+        t += p * (1 + 3600e-6 - 236e-6 * min(k, 35))
+    tr = LineTracker(p, 5000.0, FS)
+    rng = np.random.default_rng(2)
+    for k, tk in enumerate(truth):
+        lo, hi = tr.search_window(k)
+        assert lo <= tk <= hi, f"line {k} outside its search window"
+        tr.observe(k, tk + float(rng.normal(0, 1.0)), 0.95)
+        assert not tr.signal_lost(), f"signal lost at line {k}"
+
+
 def test_tracker_reports_signal_lost_only_after_sustained_noise() -> None:
     truth = [1000.0 + k * _P for k in range(400)]
     tr = LineTracker(_P, 1000.0, FS)
@@ -246,6 +303,21 @@ def test_tracker_follows_clock_drift_in_audio() -> None:
     got = np.asarray(_track(drifted, Mode.ROBOT_36))
     err = got - np.asarray(true) * 1.002
     assert float(np.abs(err).max()) < 4.0
+
+
+def test_batch_tracking_reacquires_after_replayed_audio() -> None:
+    """100 ms of audio played twice mid-image (a TX sound-card underrun):
+    the batch grid follows the syncs past the jump."""
+    audio, true = _encoder_audio(Mode.ROBOT_36)
+    at = int(true[100]) + 2000
+    rep = int(0.1016 * FS)
+    jumped = np.concatenate([audio[:at], audio[at - rep : at], audio[at:]])
+    shifted = np.asarray(true) + np.where(np.asarray(true) >= at, rep, 0)
+    got = np.asarray(_track(jumped, Mode.ROBOT_36))
+    assert got.size == MODE_TABLE[Mode.ROBOT_36].height
+    err = np.abs(got - shifted)
+    assert float(err[:100].max()) < 4.0
+    assert float(err[106:].max()) < 4.0
 
 
 @pytest.mark.parametrize("missing", [{0}, {1}, {0, 1}])

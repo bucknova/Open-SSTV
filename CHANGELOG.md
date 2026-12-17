@@ -53,6 +53,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Reception continues through short fades (QSB).** The receiver keeps
   track of line timing through a fade. This keeps later lines aligned
   and prevents an early stop at the default 5 s timeout.
+- **Images survive glitches at the sender.** If the sender's sound card
+  skips or repeats a fraction of a second of audio, or its clock
+  wanders, the receiver finds the line timing again within a few lines.
+  Before, the rest of the image smeared and then stopped.
+- **A fade near the end no longer cuts the image short.** Once three
+  quarters of the image is in, the receiver keeps drawing lines to the
+  end. They may be noisy, but the callsign at the bottom is often still
+  readable.
 - **Final slant correction works on weak signals and in Robot 36.**
   The second pass rejects false sync pulses when refining line timing.
   This option remains off by default.
