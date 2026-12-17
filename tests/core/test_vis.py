@@ -380,3 +380,85 @@ def test_detect_vis_afc_ignores_image_content() -> None:
     body = _bandpassed(audio[int(0.95 * 48_000) :])
     for start in range(0, body.size - 3 * 48_000, 48_000):
         assert detect_vis_afc(body[start : start + 3 * 48_000], 48_000) is None
+
+
+def _wobbly_leader_header(vis_code: int, fs: int = 48_000) -> np.ndarray:
+    """A header whose leader wanders ±90 Hz at 7 Hz: it passes the run
+    detector's leader check but not the AFC leader-purity check."""
+    clean = _synthesize_vis(vis_code, fs)
+    n_lead = int(round((2 * VIS_LEADER_DURATION_S + VIS_BREAK_DURATION_S) * fs))
+    t = np.arange(n_lead) / fs
+    leader = np.sin(np.cumsum(2 * np.pi * (VIS_LEADER_HZ + 90 * np.sin(2 * np.pi * 7 * t)) / fs))
+    return np.concatenate([leader, clean[n_lead:]])
+
+
+@pytest.mark.parametrize("gap_s", [0.0, 0.3])
+def test_detect_vis_afc_run_search_continues_past_rejected_header(
+    gap_s: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A header the AFC checks reject must not hide a real one later in
+    the buffer from the run detector (it used to stop at its first hit
+    per trial, leaving only the matched search to find the real one)."""
+    import open_sstv.core.vis as vis  # noqa: PLC0415
+
+    fs = 48_000
+    lead = np.concatenate([np.zeros(4800), _wobbly_leader_header(0x3C), np.zeros(int(gap_s * fs))])
+    audio = _bandpassed(np.concatenate([lead, _synthesize_vis(0x2C), np.zeros(9600)]))
+    assert detect_vis(audio, fs) is not None  # the wobbly header passes the runs
+    monkeypatch.setattr(vis, "_matched_scan", lambda *_: None)
+    got = detect_vis_afc(audio, fs)
+    assert got is not None and got.code == 0x2C
+    assert abs(got.end - (lead.size + _synthesize_vis(0x2C).size)) < 0.001 * fs
+
+
+@pytest.mark.parametrize(("snr_db", "seed"), [(None, 0), (-6.0, 3)])
+def test_detect_vis_afc_result_does_not_depend_on_buffer_cut(
+    snr_db: float | None, seed: int
+) -> None:
+    """The live decoder runs the search on every feed, so the first
+    buffer that holds the header must not get a different (or truncated)
+    answer from a longer one. A header is reported only once half a bit
+    of audio follows it, by the run detector and the matched search
+    alike."""
+    fs = 48_000
+    header = _synthesize_vis(0x2C)
+    tail = 0.5 * np.sin(2 * np.pi * 1500.0 * np.arange(fs) / fs)
+    audio = np.concatenate([np.zeros(24_000), header, tail])
+    if snr_db is not None:
+        var = 0.5 / 10 ** (snr_db / 10) * 24_000 / 2500
+        audio = audio + np.random.default_rng(seed).normal(0, np.sqrt(var), audio.size)
+    vis_end = 24_000 + header.size
+    results = set()
+    for cut in range(vis_end - int(0.04 * fs), vis_end + int(0.06 * fs), 96):
+        got = detect_vis_afc(_bandpassed(audio[:cut]), fs)
+        if got is not None:
+            results.add((got.code, got.end, got.offset_hz))
+    assert len(results) == 1
+    code, end, _ = results.pop()
+    assert code == 0x2C and abs(end - vis_end) < 0.002 * fs
+
+
+def test_matched_scan_bounds_its_search_after_a_long_tone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long steady 1900 Hz stretch (tune-up carrier) merges with the
+    leader into one candidate; the matched search must still find the
+    header at its end without building running sums over all of it."""
+    import open_sstv.core.vis as vis  # noqa: PLC0415
+
+    fs = 48_000
+    carrier = np.sin(2 * np.pi * VIS_LEADER_HZ * np.arange(20 * fs) / fs)
+    header = _synthesize_vis(0x2C)
+    audio = _bandpassed(np.concatenate([carrier, header, np.zeros(9600)]))
+    sizes: list[int] = []
+    real = vis._tone_fractions
+
+    def spy(arr: np.ndarray, *args: object) -> object:
+        sizes.append(arr.size)
+        return real(arr, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(vis, "_tone_fractions", spy)
+    got = vis._matched_scan(audio, fs)
+    assert got is not None and got[0] == 0x2C
+    assert abs(got[1] - (carrier.size + header.size)) < 0.002 * fs
+    assert sizes and max(sizes) < 3 * fs

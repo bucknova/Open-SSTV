@@ -608,8 +608,9 @@ class TestRxWatchdog:
 
     def test_watchdog_keeps_the_partial_images_audio(self, qapp) -> None:
         """A truncated image gets its recording like a complete one:
-        ``rx_audio_ready`` carries a copy of the decoder's buffer, before
-        the ``image_complete`` it is paired with."""
+        ``rx_audio_ready`` carries the decoder's buffer (not a copy: it
+        can be hundreds of MB), before the ``image_complete`` it is
+        paired with."""
         import time
 
         from open_sstv.ui.workers import _RX_WATCHDOG_LINE_FLOOR_S
@@ -647,8 +648,7 @@ class TestRxWatchdog:
 
         assert order == ["audio", "image"]
         arr, mode, vis, sr = audio[0]
-        np.testing.assert_array_equal(arr, recorded)
-        assert arr is not recorded
+        assert arr is recorded
         assert (mode, vis, sr) == (Mode.SCOTTIE_S2, 56, 48_000)
 
     def test_watchdog_trips_on_total_elapsed(self, qapp) -> None:

@@ -52,15 +52,15 @@ Concrete backends cover every pixel-RGB and YCbCr mode we ship:
 
 Agreement with the batch decoder
 --------------------------------
-Each line window carries ``FILTER_MARGIN = 4096`` samples of sosfiltfilt
-padding on both sides, so the windowed bandpass output matches what the
-batch decoder computes on the full signal (the order-4 Butterworth
-impulse response decays to <1e-10 within ~200 samples).  The decoded
-pixels are *close to* but not byte-identical with ``decode_wav``: the
-live path smooths the IF track with a 3-tap boxcar before sampling (see
-``_try_decode_next``), and commits each line's position from the
-tracker's fit at that moment, where ``decode_wav`` re-searches every line
-against the final fit.  Pixel sampling itself is
+Every filtered window carries ``FILTER_MARGIN`` samples of real audio
+on each side, and a line is only decoded once the pixel demodulator's
+lowpass has settled past its last scan (``_SETTLE_CYCLES``), so the
+windowed filters give what the batch decoder gets from the full signal.
+The decoded pixels are *close to* but not byte-identical with
+``decode_wav``: the live path smooths the IF track with a 3-tap boxcar
+before sampling (see ``_try_decode_next``), and commits each line's
+position from the tracker's fit at that moment, where ``decode_wav``
+re-searches every line against the final fit.  Pixel sampling itself is
 the one shared implementation, ``demod.sample_pixels`` (Robot 36:
 ``robot36_dsp.sample_scan``).
 """
@@ -159,25 +159,31 @@ class IncrementalDecoderBase:
       far behind" and "how far ahead" of the sync we reach.
     * ``_decode_window(inst, sync_in_win, n, grid_index)`` — perform the
       per-line pixel sampling and return a list of ``(row_idx, rgb_row)``
-      tuples.  PD returns two rows per call; Scottie / Martin return one.
-    * ``_rows_per_sync`` — 1 for Scottie / Martin, 2 for PD.
-    * ``_ready_post_sync`` — minimum post-sync offset (in samples) that
-      must be present in the buffer before a line can be decoded.  Usually
-      the end of the last channel's scan.
+      tuples.  PD returns its two rows; Robot 36 returns the row plus the
+      previous row re-emitted with its back-filled chroma; the rest one.
+    * ``_rows_per_sync`` — image rows per sync: 2 for PD, else 1.
+    * ``_ready_post_sync`` — post-sync offset (samples) of the end of the
+      last channel's scan; the line decodes once the buffer reaches it
+      plus the demod settling time.
     """
 
-    #: Samples of sosfiltfilt padding before/after each pixel region.
-    #: The order-4 Butterworth transient decays to <1e-10 in ~200 samples;
-    #: 4096 makes the windowed filter output match the batch decoder's.
+    #: Samples of real audio padding each side of a filtered window, so
+    #: the filters' edge transients never reach a sync search window or
+    #: a pixel (the narrowest demod lowpass settles in ~8 ms ≈ 400
+    #: samples; see ``_SETTLE_CYCLES``).
     FILTER_MARGIN: int = 4096
 
-    #: Tolerance (samples) applied when gating the last line's readiness.
-    #: Floating-point line-period rounding can leave the encoded audio
-    #: a few samples short of the full ``_ready_post_sync`` budget; a 128-
-    #: sample slack (≈2.7 ms at 48 kHz, well under 1 pixel of any mode)
-    #: absorbs that without risking wrong-data decodes on in-progress
-    #: lines (they're gated by the *next* sync arriving, not by this
-    #: threshold).
+    #: Audio required past a line's last scan before it is decoded, in
+    #: periods of the demod lowpass cutoff. The window is cut at the end
+    #: of the buffer, and the order-4 Butterworth's impulse response
+    #: takes ~4 cutoff periods to fall below 1e-4 of its peak (8 ms at
+    #: the narrowest 500 Hz, 2.9 ms at 1400 Hz); gating any earlier lets
+    #: the edge transient corrupt the last few pixels of the row.
+    _SETTLE_CYCLES: float = 4.0
+
+    #: The final line's readiness slack (≈2.7 ms at 48 kHz, under one
+    #: pixel of any mode): rounding in the line period can leave the
+    #: encoded audio a few samples short of the full scan.
     _READY_SLACK_SAMPLES: int = 128
 
     #: Number of image rows produced per confirmed sync pulse. Overridden
@@ -206,12 +212,13 @@ class IncrementalDecoderBase:
             )
         self._spec = spec
         self._fs = fs
-        self._vis_end_abs = vis_end_abs
         #: Tuning error measured on the VIS leader (AFC), in Hz: removed
         #: from the IF track and applied to the sync matched filter.
         self._offset_hz: float = float(offset_hz)
         #: Pixel demodulator filter width (``demod.baseband_frequency``).
         self._demod_bw_hz: float = float(demod_bw_hz)
+        #: Samples past the last scan's end a line waits for (``_SETTLE_CYCLES``).
+        self._settle_samp: int = int(np.ceil(self._SETTLE_CYCLES / self._demod_bw_hz * fs))
         #: Absolute position line 0's sync should have (audit D-H1): the
         #: tracker's anchor, so a missed line-0/1 sync cannot shift rows.
         self._line0_abs: float = line0_sync_hint(spec, fs, vis_end_abs)
@@ -276,8 +283,7 @@ class IncrementalDecoderBase:
         Must set ``self._g_lookback`` and ``self._r_lookahead`` (samples
         of audio needed before / after the sync pulse, *including* the
         ``FILTER_MARGIN`` padding on each side), and ``self._ready_post_sync``
-        (the minimum post-sync offset at which a decode attempt makes
-        sense — typically the end of the last channel's scan).
+        (the post-sync offset of the end of the last channel's scan).
 
         Any additional instance attributes needed by ``_decode_window``
         should be populated here too.
@@ -337,9 +343,9 @@ class IncrementalDecoderBase:
         -------
         list[tuple[int, NDArray[np.uint8]]]
             ``[(row_index, rgb_row), ...]`` for each line decoded in this
-            call.  PD emits two entries per completed sync; Scottie and
-            Martin emit one.  The list is empty between sync detections or
-            while waiting for enough post-sync audio.
+            call.  PD emits two entries per sync and Robot 36 re-emits the
+            previous row (see ``_decode_window``).  Empty while waiting for
+            a line's audio.
         """
         arr = np.asarray(chunk, dtype=np.float64)
         if arr.ndim != 1 or arr.size == 0:
@@ -389,8 +395,8 @@ class IncrementalDecoderBase:
             seg_end = min(current_abs, hi_i + self._score_tail + self.FILTER_MARGIN)
             seg = self._buf[seg_start - self._buf_abs_start : seg_end - self._buf_abs_start]
             if seg.size < _MIN_BP_SAMPLES or hi_i <= seg_start:
-                # Window already pruned away (stall cap) or degenerate:
-                # nothing to observe, keep the flywheel going on the fit.
+                # Defensive: a segment too short to filter has nothing
+                # to observe; the fit carries the line.
                 self._tracker.skip(k)
             else:
                 score = sync_score(
@@ -414,7 +420,8 @@ class IncrementalDecoderBase:
         """Attempt to decode the next pending line.
 
         Returns True if a line was decoded (and more may follow), False if
-        we should stop trying (not enough audio yet, or grid not anchored).
+        the next line's sync isn't committed yet, its audio hasn't all
+        arrived, or it was trimmed away (stall cap).
         """
         if self._syncs_consumed >= len(self._committed):
             return False
@@ -425,13 +432,15 @@ class IncrementalDecoderBase:
         if sync_in_buf < 0:
             return False
 
-        # Wait until the last channel's scan has fully arrived.
-        # (See the Scottie docstring for the last-line edge case —
-        # FILTER_MARGIN is asymmetric on the last sync but the Butterworth
-        # transient is tiny, so the last few pixels remain unaffected.)
-        # ``_READY_SLACK_SAMPLES`` absorbs sub-pixel rounding between the
-        # encoder's integer sample count and our float line-period math.
-        if current_abs < sync_abs + self._ready_post_sync - self._READY_SLACK_SAMPLES:
+        # Wait for the last scan plus the demod lowpass's settling time.
+        # The image's final line can't count on audio past its end (a
+        # recording may stop right there), so it only needs its scans,
+        # less a little slack for line-period rounding.
+        if self._syncs_consumed < self._grid_len - 1:
+            ready = sync_abs + self._ready_post_sync + self._settle_samp
+        else:
+            ready = sync_abs + self._ready_post_sync - self._READY_SLACK_SAMPLES
+        if current_abs < ready:
             return False
 
         # Extract the decode window.
@@ -470,24 +479,15 @@ class IncrementalDecoderBase:
         return True
 
     def _enforce_stall_cap(self) -> None:
-        """Bound ``_buf`` when a decode stalls (audit #10).
+        """Bound ``_buf`` once decoding has stopped (audit #10).
 
-        ``_prune`` trims only behind the next expected grid position, so
-        a stalled decode grows without limit in two ways: before the
-        first line ever decodes (``_prune`` early-returns entirely) and
-        after a mid-image signal loss (the prune anchor freezes while
-        dead-carrier audio piles up behind it).  Either way, once we've
-        buffered more than 1.5 image-durations past the anchor the
-        decode is not going to complete from that grid — drop the head
-        and discard sync candidates that fell off the front.
-
-        Consequences are deliberately conservative: rows already
-        decoded stay in the image; if the trim leaves fewer grid
-        positions than ``_syncs_consumed``, ``_try_decode_next``'s
-        bounds check simply stops producing new rows (bounded memory,
-        no corruption), and the caller's watchdog/reset handles the
-        stalled image exactly as it did before — just without the
-        multi-GB memory bill for long headless sessions.
+        ``_prune`` trims behind the next line, so the buffer stays small
+        while lines keep committing. After ``signal_lost()`` nothing
+        commits, the prune anchor freezes and audio piles up behind it;
+        past 1.5 image-durations the head is dropped. Decoded rows stay;
+        a line whose audio was dropped is never decoded
+        (``_try_decode_next`` returns False), and the caller's watchdog
+        ends the image.
         """
         cap = (
             int(self._grid_len * self._line_samp * 1.5)
@@ -578,10 +578,6 @@ class ScottieIncrementalDecoder(IncrementalDecoderBase):
         self._g_lookback: int = int(abs(g_start_ms) / 1000.0 * fs) + self.FILTER_MARGIN
         self._r_lookahead: int = int(r_end_ms / 1000.0 * fs) + self.FILTER_MARGIN
 
-        # Gate on the R scan END (not r_lookahead) so the final line is not
-        # starved of the trailing FILTER_MARGIN that the audio stream never
-        # supplies.  The Butterworth transient decays to <1e-10 in ~200
-        # samples, so the last few pixels are unaffected in practice.
         self._ready_post_sync: int = int(self._r_offset + self._scan_samp)
 
     def _decode_window(
@@ -1011,9 +1007,9 @@ class Robot36IncrementalDecoder(IncrementalDecoderBase):
     Y plus best-available chroma.  Row N is emitted as soon as its sync
     is processed; when row N+1's sync later arrives, row N's missing-
     chroma plane is back-filled from row N+1 and the row is re-emitted.
-    That re-emission produces a momentarily monotonicity break in
-    ``lines_decoded`` (N+1 then N), but ``get_image()`` always returns
-    a self-consistent snapshot so the UI just redraws row N.
+    So the row indices ``feed()`` returns step back (N+1 then N), but
+    ``get_image()`` always returns a self-consistent snapshot so the UI
+    just redraws row N.
     """
 
     _rows_per_sync: int = 1

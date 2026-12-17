@@ -20,9 +20,9 @@ Design notes
    per pixel at the planned sample time; we approximate that with a
    5-sample mean of the demodulated frequency track
    centred on each pixel's theoretical centre sample.  That absorbs
-   per-sample demodulator noise while staying well inside a single pixel
-   (Robot 36 chroma is ~6.6 samples/pixel at 48 kHz), so neighbouring
-   pixels and the chroma-to-sync boundary can't contaminate the read.
+   per-sample demodulator noise while staying inside a single pixel at
+   44.1/48 kHz (Robot 36 chroma is ~6.6 samples/pixel at 48 kHz, but
+   only ~1.1 at 8 kHz, where the mean spans neighbouring pixels).
 
 2. **No chroma floor.**  Byte values in [0, 38] (frequencies in
    [1500, 1620] Hz) are legitimate low-chroma readings — saturated
@@ -89,9 +89,8 @@ C_END_MS: float = C_OFFSET_MS + C_SCAN_MS
 
 #: Half-width of the mean window used for per-pixel frequency reads.
 #: A 5-sample symmetric mean (HALF=2 → samples [c-2, c-1, c, c+1, c+2])
-#: absorbs per-sample demodulator noise while staying well inside
-#: a single chroma pixel (~6.6 samples at 48 kHz), so neighbouring
-#: pixels and the chroma-to-sync boundary can't contaminate the read.
+#: absorbs per-sample demodulator noise while staying inside a single
+#: chroma pixel at 48 kHz (~6.6 samples; ~1.1 at 8 kHz).
 SAMPLE_HALF: int = 2
 
 #: slowrx byte scaling: ``byte = (freq - 1500) / 3.1372549`` maps the

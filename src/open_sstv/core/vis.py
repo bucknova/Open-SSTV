@@ -28,11 +28,13 @@ Algorithm
    30 ms start bit.
 3. Find runs of "sync-band" frequencies (1100–1300 Hz wide enough to include
    real-world drift). For each run long enough to be a 30 ms start bit
-   (≥20 ms — the 10 ms mid-leader break is intentionally rejected), try to
-   decode VIS bits at fixed 30 ms offsets from the run start.
-4. Sample the median frequency in the central 60% of each bit window (to dodge
-   filter ringing at bit edges), classify as 1 (1100 Hz) or 0 (1300 Hz),
-   verify the parity and stop bits, and reconstruct the VIS code LSB-first.
+   (≥17 ms, ≥15 ms with ``weak_signal`` — the 10 ms mid-leader break is
+   intentionally rejected), try to decode VIS bits at fixed 30 ms offsets
+   from the run start.
+4. Sample the 30th-percentile frequency in the central 60% of each bit window
+   (to dodge filter ringing at bit edges), classify as 1 (1100 Hz) or 0
+   (1300 Hz), verify the parity and stop bits, and reconstruct the VIS code
+   LSB-first.
 
 Returns ``None`` for any failure (no header found, parity mismatch, missing
 stop bit, etc.) so callers can fall through to "still searching" without
@@ -46,10 +48,14 @@ down to about −9 dB SNR, where the frequency track is too noisy for runs.
 
 Public API
 ----------
+detect_vis_afc(samples, fs) -> VisResult | None
+    What both decoders call. ``VisResult`` carries the code, the header
+    end, the measured tuning offset and the leader's SNR.
 detect_vis(samples, fs) -> tuple[vis_code: int, end_sample_index: int] | None
-    ``end_sample_index`` is the sample one past the stop bit — the first
-    sample of image data (or the optional FSKID payload, which the decoder
-    skips).
+    The plain on-frequency run detector (steps 1–4 only).
+
+The header end is the sample one past the stop bit — the first sample of
+image data (or the optional FSKID payload, which the decoder skips).
 """
 from __future__ import annotations
 
@@ -69,7 +75,7 @@ from open_sstv.core.dsp_utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from numpy.typing import NDArray
 
@@ -102,7 +108,10 @@ VIS_DATA_BITS: int = 7
 def detect_vis(
     samples: NDArray, fs: int, *, weak_signal: bool = False
 ) -> tuple[int, int] | None:
-    """Scan an audio buffer for a VIS header.
+    """Scan an audio buffer for an on-frequency VIS header.
+
+    The plain run detector, without AFC or the tone-energy checks; the
+    decoders use ``detect_vis_afc``.
 
     Parameters
     ----------
@@ -131,31 +140,24 @@ def detect_vis(
     arr = np.asarray(samples)
     if arr.ndim != 1 or arr.size == 0:
         return None
-
-    # Per-sample IF, then a 2 ms boxcar smooth to suppress sample-level
-    # jitter (narrow enough that the 10 ms mid-leader break stays
-    # distinguishable from the 30 ms start bit), plus a 20 ms smooth used
-    # only for the leader-presence check: it averages ~10 independent
-    # noise samples, giving a far steadier 1900 Hz estimate on weak
-    # signals while the 300 ms leader barely notices the edge smearing.
-    _, smooth, leader_smooth, smooth_n = _smoothed_tracks(arr, fs)
-    found = _scan_for_vis(smooth, leader_smooth, fs, smooth_n, weak_signal, 0.0)
+    smooth, leader_smooth, smooth_n = _smoothed_tracks(arr, fs)
+    found = next(
+        _scan_for_vis(smooth, leader_smooth, fs, smooth_n, weak_signal, 0.0), None
+    )
     return None if found is None else (found[0], found[1])
-
 
 
 #: Tuning offsets tried, in order, when the header is not found on
 #: frequency. The run detector's bands are ±100 Hz wide around each tone,
 #: so 70 Hz steps leave every offset in ±175 Hz within ~35 Hz of a trial.
-#: Zero comes first so an on-frequency signal is found exactly as before.
-#: Wider trials (±210 Hz) were tried and dropped: dark image content
-#: (1300–1500 Hz) under bright content reads as a VIS shifted ~+220 Hz,
-#: and the live IDLE hunt locked onto it mid-image with a wrong mode.
+#: Not wider: dark image content (1300–1500 Hz) under bright content
+#: reads as a VIS shifted ~+220 Hz, which ±210 Hz trials locked onto
+#: mid-image.
 _AFC_TRIAL_OFFSETS_HZ: tuple[float, ...] = (0.0, 70.0, -70.0, 140.0, -140.0)
 
 #: Measured offsets smaller than this are treated as zero. One output
-#: byte is 3.1 Hz, so this never costs a visible level, and it keeps the
-#: decode of an on-frequency signal bit-identical to the pre-AFC path.
+#: byte is 3.1 Hz, so this never costs a visible level, and an
+#: on-frequency signal skips the frequency shift altogether.
 AFC_DEADBAND_HZ: float = 3.0
 
 #: Leader measurement: search the periodogram this far either side of the
@@ -166,13 +168,13 @@ _AFC_MAX_OFFSET_HZ: float = 180.0
 
 #: Fraction of the band's energy (1000–2500 Hz, shifted) that the leader's
 #: spectral peak must hold. A real leader is one steady tone for 200 ms:
-#: ~0.95 at 10 dB SNR, ~0.5 at −3 dB. Image content that happens to pass
-#: the run checks (the false VIS locks seen mid-image) is spread out:
-#: ~0.02. Applied to every trial, so it also screens on-frequency hits.
+#: ~0.95 at 10 dB SNR, ~0.5 at −3 dB. Image content that passes the run
+#: checks is spread out: ~0.02. Applied to every trial, so it also
+#: screens on-frequency hits.
 _MIN_LEADER_PURITY: float = 0.15
 
 #: How much more decisive (mean |e1 − e0| / (e1 + e0) per bit) a shifted
-#: bit grid must be before ``_fsk_code`` moves the header alignment.
+#: bit grid must be before ``_fsk_realign`` moves the header alignment.
 _FSK_REALIGN_MARGIN: float = 0.1
 
 
@@ -181,8 +183,8 @@ class VisResult:
     """A decoded VIS header plus the receiver's tuning error.
 
     ``offset_hz`` is the measured frequency of the 1900 Hz leader minus
-    1900 (positive: tones arrive high). Downstream stages subtract it
-    from the IF track and shift their matched filters by it (AFC).
+    1900 (positive: tones arrive high). Downstream stages mix it out
+    before demodulating and shift their sync filters by it (AFC).
 
     ``snr_db`` is the leader's signal-to-noise ratio in a 2500 Hz
     bandwidth (``_leader_snr_db``), NaN if it could not be measured. The
@@ -207,56 +209,63 @@ def detect_vis_afc(
     Tries the header on frequency first, then at the offsets in
     ``_AFC_TRIAL_OFFSETS_HZ``, so SSB mistuning up to roughly ±175 Hz
     still decodes (the fixed 1100–1300 Hz bands lose the header beyond
-    about ±90 Hz). On a hit the tuning error is measured precisely as the
-    periodogram peak of the 1900 Hz leader (``_measure_tone``) — a hit
-    whose "leader" is not a clean tone is rejected as image content or
-    noise (``_MIN_LEADER_PURITY``) — and the
-    header is decoded once more at that offset to confirm it, then
-    checked against the header template (``_header_confirmed``). If no
-    trial yields a header, the matched search (``_matched_scan``) looks
-    for one by tone energy, which holds to about −9 dB SNR.
+    about ±90 Hz). Each header the run detector finds has its tuning
+    error measured as the periodogram peak of the 1900 Hz leader
+    (``_measure_tone``) — a "leader" that is not a clean tone is rejected
+    as image content or noise (``_MIN_LEADER_PURITY``) — and must then
+    pass the header template (``_header_confirmed``), which also decides
+    the code. If no trial yields a header, the matched search
+    (``_matched_scan``) looks for one by tone energy, which holds to
+    about −9 dB SNR.
+
+    A header whose stop bit ends within half a bit of the buffer end is
+    not reported yet (``None``): the template needs that margin, and
+    the next, longer buffer then times it the same way however the audio
+    was chunked.
     """
     arr = np.asarray(samples)
     if arr.ndim != 1 or arr.size == 0:
         return None
-    _, smooth, leader_smooth, smooth_n = _smoothed_tracks(arr, fs)
+    smooth, leader_smooth, smooth_n = _smoothed_tracks(arr, fs)
+    half_bit = int(round(VIS_BIT_DURATION_S * fs)) // 2
+    wait = False
     for trial in _AFC_TRIAL_OFFSETS_HZ:
-        found = _scan_for_vis(smooth, leader_smooth, fs, smooth_n, weak_signal, trial)
-        if found is None:
-            continue
-        code, end, l_start, l_end = found
-        tone, purity = _measure_tone(
-            arr, fs, l_start, l_end, VIS_LEADER_HZ + trial, _AFC_SEARCH_SPAN_HZ
-        )
-        offset = tone - VIS_LEADER_HZ
-        if not np.isfinite(offset):
-            offset = trial
-        if purity < _MIN_LEADER_PURITY or abs(offset) > _AFC_MAX_OFFSET_HZ:
-            continue
-        if abs(offset) < AFC_DEADBAND_HZ:
-            offset = 0.0
-        if offset != trial:
-            confirm = _scan_for_vis(
-                smooth, leader_smooth, fs, smooth_n, weak_signal, offset
+        for _, end, l_start, l_end in _scan_for_vis(
+            smooth, leader_smooth, fs, smooth_n, weak_signal, trial
+        ):
+            tone, purity = _measure_tone(
+                arr, fs, l_start, l_end, VIS_LEADER_HZ + trial, _AFC_SEARCH_SPAN_HZ
             )
-            if confirm is not None and abs(confirm[1] - end) < fs * 0.05:
-                code, end = confirm[0], confirm[1]
-        fsk_code, shift = _fsk_code(arr, fs, end, offset)
-        end += shift
-        if fsk_code is not None:
-            code = fsk_code
-        confirmed = _header_confirmed(arr, fs, end, offset)
-        if confirmed is None:
-            continue
-        # The template's bits, read where it aligns best, are the surer
-        # decode. Its alignment is adopted only for a real slip, so a
-        # clean header keeps the run detector's exact end (and on-tune
-        # decodes stay identical to the plain detector's).
-        code = confirmed[0]
-        if abs(confirmed[1] - end) > _REALIGN_MIN_S * fs:
-            end = confirmed[1]
-        snr_db = _leader_snr_db(arr, fs, l_start, l_end, VIS_LEADER_HZ + offset)
-        return VisResult(code=code, end=end, offset_hz=float(offset), snr_db=snr_db)
+            offset = tone - VIS_LEADER_HZ
+            if purity < _MIN_LEADER_PURITY or abs(offset) > _AFC_MAX_OFFSET_HZ:
+                continue
+            if abs(offset) < AFC_DEADBAND_HZ:
+                offset = 0.0
+            if offset != trial:
+                # Re-time the header with the bands centred on the
+                # measured offset.
+                for retimed in _scan_for_vis(
+                    smooth, leader_smooth, fs, smooth_n, weak_signal, offset
+                ):
+                    if abs(retimed[1] - end) < fs * 0.05:
+                        end = retimed[1]
+                        break
+            end += _fsk_realign(arr, fs, end, offset)
+            if end + half_bit > arr.size:
+                wait = True
+                break
+            confirmed = _header_confirmed(arr, fs, end, offset)
+            if confirmed is None:
+                continue
+            # Adopt the template's alignment only for a real slip, so a
+            # clean header keeps the run detector's exact end.
+            code = confirmed[0]
+            if abs(confirmed[1] - end) > _REALIGN_MIN_S * fs:
+                end = confirmed[1]
+            snr_db = _leader_snr_db(arr, fs, l_start, l_end, VIS_LEADER_HZ + offset)
+            return VisResult(code=code, end=end, offset_hz=float(offset), snr_db=snr_db)
+    if wait:
+        return None
     matched = _matched_scan(arr, fs)
     if matched is None:
         return None
@@ -267,27 +276,18 @@ def detect_vis_afc(
     return VisResult(code=code, end=end, offset_hz=float(offset), snr_db=snr_db)
 
 
-def _fsk_code(
-    arr: NDArray, fs: int, end: int, offset_hz: float
-) -> tuple[int | None, int]:
-    """Re-slice the header's data + parity bits by tone energy.
+def _fsk_realign(arr: NDArray, fs: int, end: int, offset_hz: float) -> int:
+    """Correction, in samples to add to ``end``, for a run-detector header
+    whose bit grid is misaligned.
 
-    For each 30 ms bit (central 60 %) compares the energy at the "1"
-    (1100 Hz) and "0" (1300 Hz) tones, both shifted by ``offset_hz`` —
-    the non-coherent FSK decision. Unlike thresholding the IF track it
-    is not pulled toward the noise centroid, which matters once
-    mistuning pushes the 1100 Hz tone onto the bandpass skirt.
-
-    The bit grid is also re-aligned: deep in the noise the run detector
-    can place the start bit most of a bit late, so every window
-    straddles two bits. Shifts of up to ±½ bit are scored by how
-    decisive the tone comparisons are, and a shift is adopted only when
-    it beats the detector's own alignment by a clear margin (so a clean
-    header keeps its exact timing).
-
-    Returns ``(code, shift)``: ``code`` is ``None`` when the bits fail
-    even parity (the caller keeps the IF-track decision); ``shift`` is
-    the alignment correction in samples, to add to ``end``.
+    Deep in the noise the run detector can place the start bit most of a
+    bit late, so every bit window straddles two bits. Each 30 ms bit
+    (central 60 %) is scored by the non-coherent FSK decision — the
+    energies at the "1" (1100 Hz) and "0" (1300 Hz) tones, both shifted
+    by ``offset_hz`` — and shifts of up to ±½ bit are ranked by how
+    decisive those comparisons are. A shift is adopted only when it beats
+    the detector's own alignment by a clear margin, so a clean header
+    keeps its exact timing.
     """
     bit = int(round(VIS_BIT_DURATION_S * fs))
     margin = bit // 5
@@ -302,41 +302,33 @@ def _fsk_code(
     g1 = _bandpass_power(VIS_BIT1_HZ + offset_hz, fs)
     g0 = _bandpass_power(VIS_BIT0_HZ + offset_hz, fs)
 
-    def slice_bits(shift: int) -> tuple[list[int], float] | None:
+    def decisiveness(shift: int) -> float | None:
         first = end + shift - (VIS_DATA_BITS + 2) * bit
         if first < 0 or first + n_bits * bit > arr.size:
             return None
-        bits: list[int] = []
-        decisive = 0.0
+        score = 0.0
         for i in range(n_bits):
             lo = first + i * bit + margin
             seg = np.asarray(arr[lo : lo + n.size], dtype=np.float64)
             e1 = abs(np.dot(seg, tone1)) ** 2 / g1
             e0 = abs(np.dot(seg, tone0)) ** 2 / g0
-            bits.append(1 if e1 > e0 else 0)
-            decisive += abs(e1 - e0) / (e1 + e0 + 1e-30)
-        return bits, decisive
+            score += abs(e1 - e0) / (e1 + e0 + 1e-30)
+        return score
 
-    base = slice_bits(0)
+    base = decisiveness(0)
     if base is None:
-        return None, 0
-    best_bits, best_score = base
-    best_shift = 0
+        return 0
+    best_score, best_shift = base, 0
     step = max(1, bit // 10)
     for shift in range(-(bit // 2), bit // 2 + 1, step):
         if shift == 0:
             continue
-        got = slice_bits(shift)
-        if got is not None and got[1] > best_score:
-            best_bits, best_score, best_shift = got[0], got[1], shift
-    if best_shift and best_score < base[1] + _FSK_REALIGN_MARGIN * n_bits:
-        best_bits, best_shift = base[0], 0
-    if sum(best_bits) % 2 != 0:
-        return None, best_shift
-    code = 0
-    for i, b in enumerate(best_bits[:VIS_DATA_BITS]):
-        code |= b << i
-    return code, best_shift
+        got = decisiveness(shift)
+        if got is not None and got > best_score:
+            best_score, best_shift = got, shift
+    if best_score < base + _FSK_REALIGN_MARGIN * n_bits:
+        return 0
+    return best_shift
 
 
 def _bandpass_power(freq_hz: float, fs: int) -> float:
@@ -438,7 +430,8 @@ def _leader_snr_db(arr: NDArray, fs: int, start: int, end: int, tone_hz: float) 
 
 
 def _bandpass_response(freqs: NDArray, fs: int) -> NDArray:
-    """``_bandpass_power`` for an array of frequencies, unfloored above 0.05."""
+    """``_bandpass_power`` for an array of frequencies, floored at 0.05 so
+    bins far down the skirt are not blown up into the noise estimate."""
     try:
         sos = bandpass_sos(
             SSTV_BANDPASS_LOW_HZ, SSTV_BANDPASS_HIGH_HZ, fs, order=SSTV_BANDPASS_ORDER
@@ -458,14 +451,14 @@ def _bandpass_response(freqs: NDArray, fs: int) -> NDArray:
 # to about −9 dB. It runs only when the run detector found nothing.
 
 #: Leader search: power spectra of 100 ms frames every 20 ms, summed over
-#: 15 frames (a 380 ms window, most of one leader half).
+#: 15 frames (a 380 ms window, well inside the 610 ms leader).
 _MATCH_FRAME_S: float = 0.100
 _MATCH_HOP_S: float = 0.020
 _MATCH_FRAMES: int = 15
 
-#: A window is a leader candidate when its strongest bin within
-#: ``_AFC_MAX_OFFSET_HZ`` of 1900 Hz holds this share of the band's
-#: energy. White noise peaks at ~0.08; a leader at −12 dB SNR is ~0.15.
+#: A window is a leader candidate when the Hann main lobe (5 bins) at
+#: its strongest bin within ``_AFC_MAX_OFFSET_HZ`` of 1900 Hz holds this
+#: share of the band's energy. White noise peaks at ~0.08; a leader at −12 dB SNR is ~0.15.
 #: Flat image areas pass too; the template checks below reject them.
 _MATCH_GATE_PURITY: float = 0.12
 
@@ -478,6 +471,10 @@ _MATCH_MIN_LEADER: float = 0.10
 _MATCH_MIN_SYNC: float = 0.10
 _MATCH_MIN_BITS: float = 0.12
 _MATCH_MIN_BIT: float = 0.03
+
+#: How far back from its latest candidate the matched search looks for
+#: a start bit: a leader-only candidate stretch needs ~1.3 s.
+_MATCH_SEARCH_S: float = 1.5
 
 #: Smallest disagreement between the run detector's header end and the
 #: template's that is treated as a slip and corrected.
@@ -623,9 +620,10 @@ def _header_confirmed(
 
     Near 0 dB the run detector can lock onto noise ahead of the leader,
     or slip a bit late and read a wrong code; rejecting those lets the
-    next trial or the matched search find the real header. On a header
-    it read correctly it can still be a few milliseconds out, which the
-    template alignment corrects.
+    next hit, trial or the matched search find the real header. On a
+    header it read correctly it can still be a few milliseconds out,
+    which the template alignment corrects. The caller guarantees half a
+    bit of audio after ``end``.
     """
     seg = int(round(VIS_BIT_DURATION_S * fs))
     t0 = end - _HEADER_SYMBOLS * seg
@@ -655,7 +653,7 @@ def _matched_scan(arr: NDArray, fs: int) -> tuple[int, int, int, int, float] | N
        measured precisely on the aligned leader (``_measure_tone``).
 
     Returns ``(code, end, leader_start, leader_end, offset_hz)`` for the
-    first accepted header, as ``_scan_for_vis`` does plus the offset.
+    first accepted header: what ``_scan_for_vis`` yields, plus the offset.
     """
     purity, peak_hz, n_frame, hop = _leader_windows(arr, fs)
     hot = np.flatnonzero(purity >= _MATCH_GATE_PURITY)
@@ -664,6 +662,9 @@ def _matched_scan(arr: NDArray, fs: int) -> tuple[int, int, int, int, float] | N
     seg = int(round(VIS_BIT_DURATION_S * fs))
     span = n_frame + (_MATCH_FRAMES - 1) * hop
     ms = max(1, int(round(fs / 1000)))
+    # Latest start bit whose header ends half a bit before the buffer
+    # does, the margin ``detect_vis_afc`` asks of the run detector too.
+    last = arr.size - _HEADER_SYMBOLS * seg - seg // 2
     for group in np.split(hot, np.flatnonzero(np.diff(hot) > 1) + 1):
         g_lo = int(group[0]) * hop
         g_hi = min(arr.size, int(group[-1]) * hop + span)
@@ -672,20 +673,23 @@ def _matched_scan(arr: NDArray, fs: int) -> tuple[int, int, int, int, float] | N
             continue
         # The start bit follows the leader: search from 200 ms into the
         # candidate stretch to 350 ms past it (the window can end up to
-        # its own length beyond the leader).
-        lo = max(10 * seg, g_lo + int(0.2 * fs))
-        hi = min(arr.size - _HEADER_SYMBOLS * seg, g_hi + int(0.35 * fs))
+        # its own length beyond the leader), and no further back than
+        # ``_MATCH_SEARCH_S`` from there, so a long steady tone ahead of
+        # the leader (a tune-up carrier, a flat image area) does not
+        # blow up the running sums.
+        hi = min(last, g_hi + int(0.35 * fs))
+        lo = max(10 * seg, g_lo + int(0.2 * fs), hi - int(_MATCH_SEARCH_S * fs))
         if hi <= lo:
             continue
-        # Work on a local slice so a long recording's running sums stay small.
-        base = max(0, lo - 10 * seg)
-        local = arr[base : min(arr.size, hi + _HEADER_SYMBOLS * seg)]
-        fractions = _tone_fractions(local, fs, offset, seg)
+        base = lo - 10 * seg
+        fractions = _tone_fractions(arr[base : hi + _HEADER_SYMBOLS * seg], fs, offset, seg)
         coarse = np.arange(lo, hi, ms) - base
         t0 = int(coarse[int(np.argmax(_header_score(fractions, coarse, seg)))])
-        fine = np.arange(
-            max(10 * seg, t0 - ms), min(local.size - _HEADER_SYMBOLS * seg, t0 + ms + 1)
-        )
+        if hi == last and base + t0 + ms >= hi:
+            # Best at the buffer edge: the header may end past it, and a
+            # truncated header can still pass the template. Wait.
+            continue
+        fine = np.arange(max(10 * seg, t0 - ms), min(hi - base, t0 + ms + 1))
         if fine.size:
             t0 = int(fine[int(np.argmax(_header_score(fractions, fine, seg)))])
         code = _accept_header(fractions, t0, seg)
@@ -713,19 +717,25 @@ def _moving_average(x: NDArray[np.float64], n: int) -> NDArray[np.float64]:
     return (csum[n:] - csum[:-n]) / n
 
 
-def _smoothed_tracks(
-    arr: NDArray, fs: int
-) -> tuple[NDArray, NDArray, NDArray, int]:
-    """``(inst, smooth, leader_smooth, smooth_n)`` — see ``detect_vis``."""
+def _smoothed_tracks(arr: NDArray, fs: int) -> tuple[NDArray, NDArray, int]:
+    """``(smooth, leader_smooth, smooth_n)``: the IF track smoothed for
+    the run detector.
+
+    ``smooth`` is a 2 ms boxcar, narrow enough that the 10 ms mid-leader
+    break stays distinguishable from the 30 ms start bit.
+    ``leader_smooth`` (20 ms) is used only for the leader-presence check:
+    it averages ~10 independent noise samples, a far steadier 1900 Hz
+    estimate on weak signals, while the 300 ms leader barely notices the
+    edge smearing.
+    """
     inst = instantaneous_frequency(arr, fs)
     smooth_n = max(1, int(round(0.002 * fs)))
     smooth = _moving_average(inst, smooth_n) if smooth_n > 1 else inst
     leader_smooth_n = max(1, int(round(0.020 * fs)))
-    if leader_smooth_n > smooth_n:
-        leader_smooth = _moving_average(inst, leader_smooth_n)
-    else:
-        leader_smooth = smooth
-    return inst, smooth, leader_smooth, smooth_n
+    leader_smooth = (
+        _moving_average(inst, leader_smooth_n) if leader_smooth_n > smooth_n else smooth
+    )
+    return smooth, leader_smooth, smooth_n
 
 
 def _scan_for_vis(
@@ -735,12 +745,13 @@ def _scan_for_vis(
     smooth_n: int,
     weak_signal: bool,
     offset_hz: float,
-) -> tuple[int, int, int, int] | None:
+) -> Iterator[tuple[int, int, int, int]]:
     """Run-based VIS search on an IF track, all tones shifted by ``offset_hz``.
 
-    Returns ``(code, end, leader_start, leader_end)`` for the first valid
-    header, or ``None``. The leader span is the window the leader check
-    accepted, which ``detect_vis_afc`` reuses to measure the offset.
+    Yields ``(code, end, leader_start, leader_end)`` for every valid
+    header, in buffer order, so a caller that rejects one can go on to
+    the next. The leader span is the window the leader check accepted,
+    which ``detect_vis_afc`` reuses to measure the offset.
     """
     if offset_hz:
         smooth = smooth - offset_hz
@@ -799,7 +810,7 @@ def _scan_for_vis(
         # the leader check entirely (``leader_end == leader_start == 0``)
         # or judge it on a few ms of audio. That is exactly the situation
         # after an unknown-VIS trim in ``Decoder._feed_idle`` (the buffer
-        # restarts 200 ms before the rejected header), so noise right at
+        # restarts 200 ms before the rejected header's end), so noise right at
         # the head of the buffer sailed through. No room for the leader
         # means no leader: treat it as a failed check. The second leader
         # half is 300 ms, so a real header always has the 200 ms window.
@@ -868,9 +879,8 @@ def _scan_for_vis(
         for i, bit in enumerate(data_bits):
             code |= bit << i
 
-        return (code, last_chunk_end, leader_start, leader_end)
+        yield code, last_chunk_end, leader_start, leader_end
 
-    return None
 
 __all__ = [
     "VIS_BIT0_HZ",

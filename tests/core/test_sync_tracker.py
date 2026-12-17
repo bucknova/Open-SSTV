@@ -188,6 +188,28 @@ def test_tracker_reports_signal_lost_only_after_sustained_noise() -> None:
     assert lost_at >= 100 + 60
 
 
+def test_rejected_slope_keeps_the_acquisition_window() -> None:
+    """A slope fit rejected as no real clock (2 % off) must not switch the
+    tracker to the narrow window meant for a fitted slope."""
+    tr = LineTracker(_P, 1000.0, FS)
+    for k in range(10):
+        tr.observe(k, 1000.0 + k * _P * 1.02, 0.9)
+    assert tr.line_period == _P
+    assert not tr._segments[-1].slope_fitted
+
+
+def test_tracking_never_reads_past_valid_len() -> None:
+    """A line whose search would read past ``valid_len`` is not committed,
+    even when the window's fractional end lies just inside it."""
+    hint = 1000.3
+    _, hi = LineTracker(_P, hint, FS).search_window(0)
+    limit = int(np.ceil(hi))  # hi < limit, but the search reads index ``limit``
+    score = np.zeros(limit + 100)
+    score[limit] = 1.0  # a sync that has not finished arriving
+    got = track_line_starts(score, FS, _P, 1, hint, refine=False, valid_len=limit)
+    assert got == []
+
+
 # === encoder audio ===
 
 

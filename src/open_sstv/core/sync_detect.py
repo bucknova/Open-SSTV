@@ -12,10 +12,9 @@ Algorithm
 ---------
 
 1. Decimate the bandpassed audio to 6 kHz and compute the sync matched
-   filter (``sync_tracker`` method: 1200 Hz for the sync length, then
-   1500 Hz for the porch, as a fraction of the window's energy) for each
-   distinct sync/porch shape among the modes, at a few tuning offsets.
-   Each score track is max-pooled to 1 ms.
+   filter (as ``sync_tracker.sync_score``, but with long syncs correlated
+   in 5 ms chunks) for each distinct sync/porch shape among the modes,
+   at a few tuning offsets. Each score track is max-pooled to 1 ms.
 2. For every mode, **fold** its shape's score track at the mode's line
    period: average the score at ``φ + k·P`` over all lines ``k`` for each
    phase ``φ``. Sync pulses add up at one phase; noise and image content
@@ -26,8 +25,9 @@ Algorithm
    as well (Robot 36 against Scottie DX, whose period is 7 × 150 ms).
    The winner is accepted once its fold peaks ``MIN_FOLD_Z`` robust
    standard deviations above its median, or more when it folds few lines
-   (``_FEW_LINES_Z``); its peak phase and period give
-   every line's sync, refined at the full sample rate.
+   (``_FEW_LINES_Z``). Its peak phase and period give every line's sync,
+   refined at the full sample rate, and the sync tone gives the tuning
+   offset and SNR.
 4. The first line is the earliest one whose sync is actually present
    (``_first_line``), so audio before the transmission is not decoded
    as image. For Robot 36, whose lines alternate Cr and Cb chroma, the
@@ -72,13 +72,11 @@ MIN_LINES: int = 8
 #: maximum over every mode, period, offset and phase tried).
 MIN_FOLD_Z: float = 8.0
 
-#: A fold over few lines peaks far higher on noise: on air, 12 s folds of
-#: Scottie DX (9–11 lines) cleared z 8 about 150 times in a day, almost
-#: all at 8–10 and once at 13, while real locks on 22+ lines scored
-#: 13–61. So the bar rises as the lines fall: ``(max lines, z)``, first
-#: match wins, ``MIN_FOLD_Z`` above the last. Real signals at −3 dB
-#: (2500 Hz) still clear it: Scottie DX and Pasokon P7 score 12.6–14.5,
-#: PD 180/240/290 28+, Scottie S1 14–15, Martin M1 16–21.
+#: A fold over few lines peaks far higher on noise (on air, 9–11 line
+#: Scottie DX folds of noise reached z 8–13), so the bar rises as the
+#: lines fall: ``(max lines, z)``, first match wins, ``MIN_FOLD_Z`` above
+#: the last. Real signals at −3 dB SNR still clear it: Scottie DX and
+#: Pasokon P7 score 12.6–14.5, Scottie S1 14–15, Martin M1 16–21.
 _FEW_LINES_Z: tuple[tuple[int, float], ...] = ((15, 12.5), (30, 10.0))
 
 
@@ -88,6 +86,7 @@ def _min_fold_z(n_lines: int) -> float:
         if n_lines <= max_lines:
             return z
     return MIN_FOLD_Z
+
 
 #: Line-period search, as a fraction of the nominal period.
 _PERIOD_SPAN: float = 0.003
@@ -127,9 +126,11 @@ class SyncLock:
 
     ``first_sync`` is the sample index (in the buffer passed in) of the
     first image line's sync pulse; ``period`` is the measured line
-    period in samples. ``offset_hz`` is the tuning offset trial that
-    matched best (coarse: within ~50 Hz). ``lines`` is how many lines
-    of sync were folded, ``z`` the fold's peak score.
+    period in samples. ``offset_hz`` is the tuning offset measured on
+    the sync tone (the best coarse trial if it could not be measured),
+    and ``snr_db`` the SNR in 2500 Hz measured with it (NaN if not).
+    ``lines`` is how many lines of sync were folded, ``z`` the fold's
+    peak in robust standard deviations.
     """
 
     mode: Mode
@@ -157,10 +158,10 @@ def _abs2(z: NDArray[np.complex128]) -> NDArray[np.float64]:
 
 
 class _ScoreBank:
-    """Sync matched-filter scores (``sync_tracker.sync_score``) for any
-    sync/porch shape at one tuning offset, sharing the mixing work: the
-    1200 and 1500 Hz running sums are computed once and every shape is
-    a pair of differences of them."""
+    """Sync matched-filter scores for any sync/porch shape at one tuning
+    offset. The 1200 and 1500 Hz running sums are computed once and
+    shared by every shape. Same score as ``sync_tracker.sync_score``,
+    except that syncs over ``_SYNC_CHUNK_MS`` are correlated in chunks."""
 
     def __init__(self, analytic: NDArray, fs: int, offset_hz: float) -> None:
         w = 2.0 * np.pi * np.arange(analytic.size) / fs
@@ -184,12 +185,12 @@ class _ScoreBank:
             # Long syncs are correlated in chunks of at most
             # ``_SYNC_CHUNK_MS`` whose energies add: the same score for a
             # clean tone, but a 30 Hz tuning error (half a trial step)
-            # costs ~7 % instead of ~75 % over PD's 20 ms pulse, where
-            # it let Scottie DX's shorter template win on PD 90 audio.
+            # costs ~7 % instead of ~75 % over PD's 20 ms pulse, enough
+            # for Scottie DX's shorter template to win on PD 90 audio.
             chunks = max(1, int(np.ceil(sync_ms / _SYNC_CHUNK_MS)))
             edges = np.round(np.linspace(0, ts, chunks + 1)).astype(int)
-            # Slices, not index arrays, and |z|² as re² + im²: this runs
-            # for every shape and offset on each sync-start check.
+            # Slices and re² + im²: this runs for every shape and offset
+            # on each check.
             sync, porch = self._sync, self._porch
             a = np.zeros(n)
             for c0, c1 in zip(edges[:-1], edges[1:], strict=True):
@@ -248,10 +249,9 @@ def detect_line_sync(
     total_ms = dec.size * 1000.0 / _DETECT_FS
     candidates = _candidate_modes()
     # Every mode must be in the running: with a short buffer the slow
-    # modes (Scottie DX, PD 240/290, Pasokon P7) have too few lines to
-    # fold, and a faster mode that half-fits their image wins instead
-    # (Pasokon P7 read as P3, whose period is exactly half). The decoder
-    # keeps this much history, so waiting costs no lines.
+    # modes have too few lines to fold, and a faster mode that half-fits
+    # their image wins instead (Pasokon P7 read as P3, half its period).
+    # The decoder keeps this much history, so waiting costs no lines.
     if total_ms < (min_lines + 1) * max(s.line_time_ms for s in candidates):
         return None
     analytic = analytic_signal(dec)
@@ -290,21 +290,20 @@ def detect_line_sync(
     if not found:
         return None
     # The highest contrast picks the mode; z only decides whether it is
-    # real yet. Gating first and picking second let a lower-contrast
-    # mode win while the right one was still short of the bar: on a
-    # strong Scottie S1, image structure in its own fold held z at 11
-    # (contrast 0.60) while Wraase SC2-180 passed at z 23 (contrast
-    # 0.28). If the best mode is not yet clear, wait for more lines.
+    # real yet. Gating first would let a lower-contrast mode win while
+    # the right one is still short of the bar (on a strong Scottie S1,
+    # image structure held its z at 11 while Wraase SC2-180 passed at
+    # 23), so if the best mode is not yet clear, wait for more lines.
     best = max(found, key=lambda f: f[1])
-    if best[0] < max(MIN_FOLD_Z, _min_fold_z(best[6])):
+    if best[0] < _min_fold_z(best[6]):
         return None
     # A period that is a whole multiple of another mode's (Scottie DX is
     # 7 × Robot 36) folds the shorter mode's pulses just as well. The
     # real fundamental keeps most of the contrast at its own period; a
     # long-period signal folded at a sub-multiple keeps only 1/m of it.
-    # The winner has already cleared the z bar, so the fundamental need
-    # not: its own fold carries more image structure (a colour photo held
-    # Robot 36 just under it while Scottie DX cleared it).
+    # The fundamental need not clear the z bar itself: its own fold
+    # carries more image structure (a colour photo held Robot 36 just
+    # under it while Scottie DX cleared it).
     for cand in sorted(found, key=lambda f: f[4]):
         ratio = best[4] / cand[4]
         m = round(ratio)
@@ -321,9 +320,10 @@ def detect_line_sync(
     scale = fs / 1000.0
     line_period = float(period_ms * scale)
     first_sync = float((phase_ms + first * period_ms) * scale)
-    # The coarse offset can be 50 Hz out, a full cycle over a 20 ms PD
-    # sync, which pulls the fold's peak off the pulse: measure the tone,
-    # refine the phase with it, then measure again on the refined grid.
+    # The coarse offset can be 30 Hz out, over half a cycle across a
+    # 20 ms PD sync, which pulls the fold's peak off the pulse: measure
+    # the tone, refine the phase with it, then measure again on the
+    # refined grid.
     offset, _ = _measure_sync_tone(arr, fs, spec, first_sync, line_period, off)
     first_sync = _refine_phase(arr, fs, spec, offset, first_sync, line_period)
     if spec.name == Mode.ROBOT_36 and not _robot36_even_phase(
@@ -332,9 +332,8 @@ def detect_line_sync(
         first_sync += line_period
     offset, snr_db = _measure_sync_tone(arr, fs, spec, first_sync, line_period, offset)
     # The tone at the sync positions must lie near the trial that
-    # matched. Further out it is not this signal's sync: interference
-    # with a line-like period (on air it pinned the offset at the limit,
-    # +195 Hz, over and over) and no sync tone.
+    # matched; further out it is not a sync tone but interference with a
+    # line-like period (on air it pinned the offset at the search limit).
     if abs(offset - off) > _MAX_REFINE_HZ:
         return None
     return SyncLock(
@@ -355,6 +354,8 @@ _TONE_SEARCH_HZ: float = 70.0
 _MAX_REFINE_HZ: float = 75.0
 _NOISE_LOW_HZ: float = 1750.0
 _NOISE_HIGH_HZ: float = 2350.0
+#: Fewest samples per pulse worth a periodogram.
+_MIN_TONE_SAMPLES: int = 32
 
 
 def _measure_sync_tone(
@@ -367,8 +368,8 @@ def _measure_sync_tone(
 ) -> tuple[float, float]:
     """``(offset_hz, snr_db)`` from the sync pulses at ``first + k·period``.
 
-    Each pulse, less 0.5 ms at either end, is a clean 1200 Hz tone in
-    noise, like the VIS leader. Their Hann periodograms are averaged;
+    Each pulse, less up to 0.5 ms at either end, is a clean 1200 Hz tone
+    in noise, like the VIS leader. Their Hann periodograms are averaged;
     the tuning offset is the peak within ``_TONE_SEARCH_HZ`` of
     ``coarse_hz`` (parabolic interpolation), and the SNR compares the
     tone's main-lobe energy with the median noise density between
@@ -376,9 +377,12 @@ def _measure_sync_tone(
     does. Falls back to ``(coarse_hz, nan)`` when there is too little to
     measure.
     """
-    edge = int(round(0.0005 * fs))
-    n = int(round(spec.sync_pulse_ms / 1000.0 * fs)) - 2 * edge
-    if n < 32:
+    pulse = int(round(spec.sync_pulse_ms / 1000.0 * fs))
+    # Trim less off short pulses at low rates (a Martin sync is 39
+    # samples at 8 kHz) so enough remain to measure.
+    edge = min(int(round(0.0005 * fs)), max(0, (pulse - _MIN_TONE_SAMPLES) // 2))
+    n = pulse - 2 * edge
+    if n < _MIN_TONE_SAMPLES:
         return coarse_hz, float("nan")
     nfft = 1 << int(np.ceil(np.log2(n * 16)))
     window = np.hanning(n)

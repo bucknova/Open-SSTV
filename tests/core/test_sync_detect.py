@@ -110,6 +110,24 @@ def test_robot36_starts_on_an_even_line() -> None:
         assert line % 2 == 0
 
 
+def test_measures_the_sync_tone_at_8_khz() -> None:
+    """At 8 kHz a Martin M2 sync is only 39 samples; the tone is still
+    measured, so the offset is refined off the 60 Hz trial grid."""
+    fs = 8000
+    spec = MODE_TABLE[Mode.MARTIN_M2]
+    audio = encode(_blocks(spec.width, spec.height), Mode.MARTIN_M2, sample_rate=fs)
+    x = audio.astype(np.float64) / 32768.0
+    n = np.arange(x.size)
+    x = np.real(hilbert(x) * np.exp(2j * np.pi * 25.0 * n / fs))
+    var = float(np.mean(x**2)) / 10.0 * (fs / 2) / 2500
+    x = x + np.random.default_rng(1).normal(0.0, np.sqrt(var), x.size)
+    clip = x[5 * fs : 17 * fs]
+    lock = detect_line_sync(sstv_bandpass(clip, fs), fs)
+    assert lock is not None and lock.mode == Mode.MARTIN_M2
+    assert lock.offset_hz == pytest.approx(25.0, abs=12.0)
+    assert np.isfinite(lock.snr_db)
+
+
 def test_noise_is_not_a_mode() -> None:
     rng = np.random.default_rng(7)
     for _ in range(4):

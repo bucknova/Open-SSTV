@@ -3,7 +3,7 @@
 
 Owns format conversion (``to_mono_float32``), run extraction on boolean
 masks (``find_runs``), bandpass filter construction (``bandpass_sos`` for
-use with ``sosfiltfilt``) and the decoder's SSTV-band pre-demod filter
+use with ``sosfiltfilt``) and the decoder's SSTV-band filter
 (``sstv_bandpass``). Kept tiny on purpose — anything mode-specific belongs
 in ``modes.py``, not here.
 
@@ -22,9 +22,11 @@ bandpass_sos(low_hz, high_hz, fs, order=4) -> np.ndarray
     coefficients are numerically fragile at the narrow bandwidths we use.
 
 sstv_bandpass(x, fs, offset_hz=0.0) -> np.ndarray
-    Zero-phase 1000–2500 Hz bandpass applied before FM demodulation by
-    both the batch and the incremental decoder (one implementation, so
-    the two can't drift apart); ``offset_hz`` shifts it with AFC.
+    Zero-phase 1000–2500 Hz bandpass that feeds VIS detection, sync
+    scoring and sync-start detection in both the batch and the
+    incremental decoder (one implementation, so the two can't drift
+    apart); ``offset_hz`` shifts it with AFC. The pixel demodulator
+    (``demod.baseband_frequency``) reads raw audio instead.
 """
 from __future__ import annotations
 
@@ -91,8 +93,8 @@ def find_runs(mask: NDArray[np.bool_]) -> list[tuple[int, int]]:
     if mask.size == 0:
         return []
     diff = np.diff(mask.astype(np.int8))
-    starts = (np.where(diff == 1)[0] + 1).tolist()
-    ends = (np.where(diff == -1)[0] + 1).tolist()
+    starts = (np.nonzero(diff == 1)[0] + 1).tolist()
+    ends = (np.nonzero(diff == -1)[0] + 1).tolist()
     if mask[0]:
         starts.insert(0, 0)
     if mask[-1]:
@@ -136,7 +138,7 @@ def bandpass_sos(
     )
 
 
-# Bandpass edges for the decoder's pre-demod filter. The SSTV signalling
+# Bandpass edges for the decoder's SSTV-band filter. The SSTV signalling
 # frequencies span 1100 Hz (VIS '1') through 2300 Hz (white luma); we push
 # the edges out to 1000–2500 Hz to leave ~100 Hz of margin for filter
 # rolloff and plausible TX/RX clock drift. Butterworth order 4 gives

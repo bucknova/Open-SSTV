@@ -1003,3 +1003,35 @@ def test_partial_buffer_holds_the_image_being_decoded() -> None:
     np.testing.assert_allclose(buf[-4800:], half[-4800:])
     dec.reset()
     assert dec.partial_buffer() is None
+
+
+def test_decode_wav_skips_header_with_unknown_code() -> None:
+    """A header with an unknown code (noise, or a mode we do not decode)
+    ahead of a real transmission is skipped, as the live decoder does,
+    rather than ending the decode."""
+    from open_sstv.core.modes import mode_from_vis  # noqa: PLC0415
+    from tests.core.test_vis import _synthesize_vis  # noqa: PLC0415
+
+    fs = 48_000
+    assert mode_from_vis(0x01) is None
+    image_audio = _audio_for(Mode.MARTIN_M4, _make_gradient(320, 128))
+    ref = decode_wav(image_audio, fs)
+    assert ref is not None
+    audio = np.concatenate([np.zeros(fs // 4), 0.5 * _synthesize_vis(0x01), image_audio])
+    result = decode_wav(audio, fs)
+    assert result is not None and result.mode == Mode.MARTIN_M4
+    assert _mae(result.image, ref.image) < 2.0
+
+
+@pytest.mark.parametrize(("mode", "lines"), [(Mode.ROBOT_36, 2), (Mode.MARTIN_M1, 1)])
+def test_sync_start_skips_a_first_line_just_before_the_buffer(mode: Mode, lines: int) -> None:
+    """Phase refinement can leave the first sync a few samples before the
+    buffer. That line is skipped — for Robot 36 a whole line pair, so the
+    image still starts on a Cr line rather than with Cr and Cb swapped."""
+    from open_sstv.core.decoder import _sync_start_vis_end  # noqa: PLC0415
+    from open_sstv.core.sync_detect import SyncLock  # noqa: PLC0415
+
+    fs = 48_000
+    period = MODE_TABLE[mode].line_time_ms / 1000 * fs
+    lock = SyncLock(mode=mode, first_sync=-3.0, period=period, offset_hz=0.0, lines=60, z=10.0)
+    assert _sync_start_vis_end(MODE_TABLE[mode], fs, lock) == round(-3.0 + lines * period)

@@ -207,7 +207,8 @@ class AppConfig:
     # to 200%. Off by default — the typical USB-audio rig only needs ~10-15%.
     tx_output_overdrive: bool = False
     # v0.1.13: relaxes VIS leader presence (0.40 → 0.25) and start-bit
-    # minimum duration (20 ms → 15 ms) for weak/fading signal conditions.
+    # minimum duration (20 ms → 15 ms) for weak/fading signal conditions,
+    # and also starts images from their line sync when the VIS is missed.
     rx_weak_signal_mode: bool = False
     # v0.3.7: how many seconds without a new decoded line before the RX
     # watchdog abandons an in-progress decode and keeps the partial image.
@@ -216,11 +217,10 @@ class AppConfig:
     # propagation conditions with longer, deeper QSB fading cycles.
     rx_watchdog_timeout_s: int = 5
     # v0.1.18: when True, the completed image is re-decoded in a single pass
-    # with slant correction (np.polyfit across all sync candidates). Off by
-    # default because polyfit has no outlier rejection — on weak/marginal
-    # signals the least-squares fit is corrupted by false-positive sync
-    # detections, producing an image worse than the progressive decode.
-    # Opt-in for clean, timing-drifted signals only.
+    # (``decode_wav``), which refines every line's timing against a robust
+    # line fit over the whole image (``sync_tracker.LineTracker``) instead
+    # of the per-line commitments the live decode makes as audio arrives.
+    # Off by default: the live image is used as-is.
     apply_final_slant_correction: bool = False
 
     # --- TX banner ---

@@ -140,7 +140,7 @@ DEFAULT_PTT_DELAY_S = 0.2
 #: lines).
 #:
 #: **Incremental path, IDLE** — 1 s.  The 0.1 s "paint-as-you-go"
-#: cadence below would call ``detect_vis`` 10× per second on a rolling
+#: cadence below would call ``detect_vis_afc`` 10× per second on a rolling
 #: noisy pre-VIS buffer.  Each call is an independent chance for a
 #: noise-triggered *unknown-VIS false positive*, and on that path
 #: ``Decoder._feed_idle`` trims the buffer past ``vis_end`` — which can
@@ -1954,7 +1954,8 @@ class RxWorker(QObject):
 
     @Slot(bool)
     def set_weak_signal(self, enabled: bool) -> None:
-        """Enable or disable weak-signal VIS detection mode.
+        """Enable or disable weak-signal mode: relaxed VIS detection plus
+        sync start (images started from line sync when the VIS is missed).
 
         Decorated ``@Slot(bool)`` so the GUI thread can dispatch this
         via a queued signal connection, guaranteeing the decoder rebuild
@@ -2349,10 +2350,10 @@ class RxWorker(QObject):
            configurable (default 5 s) via Settings → Receive so
            operators can tune it for their propagation conditions.
 
-        On trip, emit a truncated ``image_complete`` carrying whatever
-        lines we managed to decode so the user still gets the partial
-        image in their gallery, then call ``_decoder.reset()`` and
-        return the worker to IDLE for the next VIS.
+        On trip, emit ``rx_audio_ready`` with the partial recording and
+        then a truncated ``image_complete`` carrying whatever lines were
+        decoded, so the partial image reaches the gallery; then call
+        ``_decoder.reset()`` and return the worker to IDLE.
         """
         if self._decoding_mode is None:
             # Shouldn't happen — _decoding is True but no mode recorded.
@@ -2407,12 +2408,14 @@ class RxWorker(QObject):
         # the un-decoded tail).
         if self._last_progress_image is not None and self._last_progress_lines > 0:
             # Its recording too, as for a complete image (the slot pairs
-            # it with the image_complete that follows). Ended images are
-            # where false starts show up, so they are worth keeping.
+            # it with the image_complete that follows): ended images are
+            # where false starts show up. No copy: it can run to ~170 MB
+            # (PD-290 at the buffer cap), and ``reset()`` below only drops
+            # the decoder's reference, so nothing writes to it afterwards.
             raw = self._decoder.partial_buffer()
             if isinstance(raw, np.ndarray) and raw.size > 0:
                 self.rx_audio_ready.emit(
-                    raw.copy(),
+                    raw,
                     self._decoding_mode,
                     self._decoding_vis,
                     self._sample_rate,

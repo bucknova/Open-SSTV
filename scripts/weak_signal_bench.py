@@ -11,7 +11,8 @@ For every (mode, SNR, seed) it reports, separately:
 * ``vis``    — VIS detected with the right code (1/0)
 * ``tim``    — median |line start error| in samples vs. the encoder's exact
                sync positions (only when VIS was found)
-* ``psnr``   — PSNR (dB) of the full noisy decode vs. the source image
+* ``psnr``   — PSNR (dB) of the full noisy decode vs. the source image;
+               a failed decode counts as 0 dB in the mean
 * ``oracle`` — PSNR of the pixel stage alone: the decoder's demodulator
                (filter width from the measured SNR) with the exact line
                grid. Separates "lost sync" from "noisy pixels".
@@ -69,7 +70,9 @@ def _clean(mode: Mode):
     if mode.value in _clean_cache:
         return _clean_cache[mode.value]
     spec = MODE_TABLE[mode]
-    img = Image.open(TEST_IMAGE).convert("RGB").resize((spec.width, spec.height))
+    # PD's ``spec.height`` counts syncs (two rows each), so size the
+    # source by ``display_height``; it is also the reference image.
+    img = Image.open(TEST_IMAGE).convert("RGB").resize((spec.width, spec.display_height))
     pcm = encode(img, mode, sample_rate=FS).astype(np.float64) / 32768.0
     lead = np.zeros(int(LEAD_S * FS))
     tail = np.zeros(int(TAIL_S * FS))
@@ -79,14 +82,7 @@ def _clean(mode: Mode):
     period = spec.line_time_ms / 1000.0 * FS
     first = vis_end + first_sync_offset_samples(spec, FS)
     grid = [int(round(first + k * period)) for k in range(spec.height)]
-    # Decoded once to get the output shape (PD modes decode two rows per
-    # line), then the source image at that shape is the reference.
-    shape = np.asarray(
-        dec._PIXEL_DECODERS[mode](baseband_frequency(sig, FS), FS, spec, grid)
-    ).shape
-    ref = np.asarray(
-        Image.open(TEST_IMAGE).convert("RGB").resize((shape[1], shape[0]))
-    )
+    ref = np.asarray(img)
     out = (sig, sig_pow, vis_end, grid, ref)
     _clean_cache[mode.value] = out
     return out
@@ -168,7 +164,8 @@ def main() -> None:
 
     print(f"offset {a.offset:+.0f} Hz | "
           f"SNR in {REF_BW_HZ:.0f} Hz | vis = VIS ok fraction | tim = median "
-          f"line-start err (samples) | psnr/oracle vs source image (dB)")
+          f"line-start err (samples) | psnr/oracle vs source image (dB), "
+          f"failed decode = 0 dB")
     for m in modes:
         print(f"\n{m}")
         print(f"{'SNR':>6} {'vis':>5} {'tim':>7} {'psnr':>7} {'oracle':>7}")

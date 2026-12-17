@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Weak-signal line timing: sync matched filter + robust line tracker.
 
-The original line-timing path (``sync.find_sync_candidates`` →
-``walk_sync_grid`` / ``slant``) thresholds the instantaneous-frequency
-track. That works on strong signals but collapses around 10 dB SNR
-(2500 Hz reference bandwidth): FM "clicks" fragment the sync runs, the
-length filter rejects them, and false candidates drag the least-squares
-slant fit off by tens of samples. This module replaces it with the two
-pieces a weak-signal receiver needs.
+Thresholding the instantaneous-frequency track for 1200 Hz runs works on
+strong signals but collapses around 10 dB SNR (2500 Hz reference
+bandwidth): FM "clicks" fragment the sync runs and false candidates drag
+a least-squares slant fit off by tens of samples. This module has the
+two pieces a weak-signal receiver needs instead.
 
 1. ``sync_score`` — a **non-coherent matched filter** for the sync pulse
    and the porch that follows it. At every sample ``n`` it correlates the
@@ -42,14 +40,18 @@ path additionally re-searches every line against the final fit
 (``track_line_starts(refine=True)``).
 
 Frequency offset (AFC): every tone frequency here is shifted by
-``offset_hz``, the tuning error measured on the VIS leader.
+``offset_hz``, the tuning error measured on the VIS leader (or on the
+sync tone, for an image found by ``sync_detect``).
 
 Public API
 ----------
 sync_score(x, fs, sync_ms, porch_ms, offset_hz=0.0) -> NDArray
+score_valid_len(n, fs, sync_ms, porch_ms) -> int
 locate_peak(score, lo, hi) -> (position, contrast)
 LineTracker(line_period, line0_hint, fs)
-track_line_starts(score, fs, line_period, n_lines, line0_hint, *, refine=True) -> list[int]
+track_line_starts(score, fs, line_period, n_lines, line0_hint, *,
+                  refine=True, valid_len=None) -> list[int]
+SCORE_EDGE_S, CONFIDENT_CONTRAST
 """
 from __future__ import annotations
 
@@ -106,10 +108,10 @@ CONFIDENT_CONTRAST: float = 0.45
 #: at most 0.23 on a colour photo at −6 dB SNR in Martin, Scottie,
 #: Robot 36 and PD. At 0.45 the median only crosses once ~90 % of the
 #: window is noise (0.5 / (1 − 0.45)), so a fade of most of 10 s is
-#: still bridged. Scale-free on purpose: a fixed 0.25 ms "hit" radius
-#: (the old rule) was narrower than the peak jitter of Scottie's 9 ms
-#: sync at −3 dB and ended real images early. Deliberately late: a false
-#: "lost" truncates a real image, a missed one only paints noise rows.
+#: still bridged. Scale-free on purpose: a fixed hit radius in ms is
+#: narrower than the peak jitter of Scottie's 9 ms sync at −3 dB.
+#: Deliberately late: a false "lost" truncates a real image, a missed
+#: one only paints noise rows.
 _LOST_MIN_LINES: int = 24
 _LOST_MIN_S: float = 10.0
 _LOST_MEDIAN_FRAC: float = 0.45
@@ -120,12 +122,11 @@ _LOST_MEDIAN_FRAC: float = 0.45
 _STEP_LINES: int = 5
 _STEP_MIN_S: float = 0.0008
 
-#: Minimum slope sanity: a fitted period further than this from nominal
-#: is rejected (keep the previous fit) — never a real clock.
+#: A fitted period further than this from nominal is rejected (the
+#: previous fit is kept): never a real clock.
 _MAX_SLOPE_DEV: float = 0.01
 
-
-#: Samples at the end of a buffer whose score is not yet final: the
+#: End of a buffer (seconds) whose score is not yet final: the
 #: bandpass (``sosfiltfilt``) and Hilbert transform both see the buffer
 #: edge, and their transients reach ~5 ms back from it.
 SCORE_EDGE_S: float = 0.010
@@ -284,10 +285,9 @@ class LineTracker:
         n = self._lost_window
         if len(self._recent) < n:
             return False
-        # Judged against the current fit, not the prediction each line had
-        # when it arrived: at 0 dB the first lines can pull an unsettled
-        # fit around for a dozen lines, and those real syncs counted as
-        # misses used to declare a Martin image lost at line 24.
+        # Judged against the current fit, not each line's prediction when
+        # it arrived: at 0 dB an unsettled fit wanders for a dozen lines,
+        # and counting those real syncs as misses ends images early.
         return self.lost_statistic() > _LOST_MEDIAN_FRAC
 
     def lost_statistic(self) -> float:
@@ -381,6 +381,7 @@ class LineTracker:
             return
         a, b = seg.a, seg.b
         sigma = self._sigma
+        fitted = False
         for _ in range(6):
             res = y - (a + b * k)
             mad = float(np.median(np.abs(res - np.median(res)))) * 1.4826
@@ -397,8 +398,11 @@ class LineTracker:
             if abs(nb / self._p - 1.0) > _MAX_SLOPE_DEV:
                 break
             a, b = na, nb
+            fitted = True
         seg.a, seg.b = a, b
-        seg.slope_fitted = True
+        # Only an accepted fit narrows ``search_window``; a failed one
+        # leaves the slope at the pinned period.
+        seg.slope_fitted = seg.slope_fitted or fitted
         self._sigma = sigma
 
     def reobserve_all(self, obs: list[tuple[int, float, float]]) -> None:
@@ -458,13 +462,15 @@ def track_line_starts(
     if n_lines <= 0 or line_period <= 0 or score.size == 0:
         return []
     limit = score.size if valid_len is None else min(score.size, valid_len)
+    final = score[:limit]
     tr = LineTracker(line_period, line0_hint, fs)
     committed: list[float] = []
     for k in range(n_lines):
         lo, hi = tr.search_window(k)
-        if hi >= limit or hi < 0:
+        end = int(np.ceil(hi)) + 1
+        if end > limit or hi < 0:
             break
-        pos, q = locate_peak(score, int(np.floor(lo)), int(np.ceil(hi)) + 1)
+        pos, q = locate_peak(final, int(np.floor(lo)), end)
         tr.observe(k, pos, q)
         committed.append(tr.position(k))
     if not refine or len(committed) < _ACQUIRE_LINES:
@@ -472,8 +478,8 @@ def track_line_starts(
     half = int(np.ceil(tr.base_half_window))
     obs: list[tuple[int, float, float]] = []
     for k in range(len(committed)):
-        c = tr.position(k)
-        pos, q = locate_peak(score, int(c) - half, int(c) + half + 2)
+        c = int(round(tr.position(k)))
+        pos, q = locate_peak(final, c - half, c + half + 1)
         obs.append((k, pos, q))
     tr.reobserve_all(obs)
     return [int(round(tr.position(k))) for k in range(len(committed))]

@@ -23,8 +23,9 @@ Public API
 
 ``decode_wav(samples, fs) -> DecodedImage | None``
     One-shot decode of an entire audio buffer. Returns the first complete
-    image found, or ``None`` if no VIS or supported mode was detected.
-    This is what the CLI and the round-trip tests call.
+    image found — after its VIS, or recognised from its line sync when no
+    header for a known mode is found — or ``None``. This is what the CLI
+    and the round-trip tests call.
 
 ``Decoder``
     Streaming, pull-model API used by ``ui/workers.py``. Callers push
@@ -43,7 +44,7 @@ drift) through per-line matched-filter peaks, Tukey-weighted so noise
 peaks cannot drag it, anchored on the expected line-0 position from the
 VIS end. ``decode_wav`` additionally re-searches every line against the
 final fit. The VIS detector also measures the tuning error on the leader
-(AFC); it is subtracted from the IF track and the sync filter is shifted
+(AFC); the pixel demodulator mixes it out and the sync filter is shifted
 by it.
 """
 from __future__ import annotations
@@ -126,9 +127,12 @@ def decode_wav(
 ) -> DecodedImage | None:
     """Decode an audio buffer into a single SSTV image.
 
-    Looks for the first VIS header, dispatches into the right per-mode
-    decoder, and returns the resulting image. Returns ``None`` if no
-    VIS was found or the VIS code isn't a mode in ``MODE_TABLE``.
+    Looks for the first VIS header of a mode in ``MODE_TABLE`` (skipping
+    headers with unknown codes, as the live decoder does), dispatches
+    into the right per-mode decoder, and returns the resulting image.
+    Without such a header the mode and first line come from the line
+    sync (``sync_detect``). Returns ``None`` if neither is found or the
+    audio holds no complete image.
 
     Parameters
     ----------
@@ -152,13 +156,19 @@ def decode_wav(
     # edge choices.
     filtered = _bandpass(arr, fs)
 
-    vis = detect_vis_afc(filtered, fs)
-    if vis is not None:
-        vis_code, vis_end, offset = vis.code, vis.end, vis.offset_hz
-        snr_db = vis.snr_db
-        mode = mode_from_vis(vis_code)
+    vis, mode, search_from = None, None, 0
+    while mode is None:
+        vis = detect_vis_afc(filtered[search_from:], fs)
+        if vis is None:
+            break
+        mode = mode_from_vis(vis.code)
         if mode is None:
-            return None
+            # Unknown code: search on from just before its end, as
+            # ``Decoder._feed_idle`` does.
+            search_from += max(1, vis.end - int(_UNKNOWN_VIS_KEEP_S * fs))
+    if vis is not None and mode is not None:
+        vis_code, vis_end = vis.code, search_from + vis.end
+        offset, snr_db = vis.offset_hz, vis.snr_db
     else:
         # No header (a recording that starts mid-transmission, or a VIS
         # lost in noise): recognise the mode from its line sync.
@@ -173,9 +183,10 @@ def decode_wav(
 
     spec = MODE_TABLE[mode]
     # AFC: re-centre the bandpass (used for sync) on the mistuned signal;
-    # the pixel demodulator removes the tuning error measured on the VIS
-    # leader, so every pixel sampler sees on-frequency tones. Its filter
-    # width follows the leader's SNR.
+    # the pixel demodulator mixes out the tuning error (measured on the
+    # VIS leader, or on the sync pulses for a sync start), so every pixel
+    # sampler sees on-frequency tones. Its filter width follows the
+    # measured SNR.
     if offset:
         filtered = _bandpass(arr, fs, offset)
     inst = baseband_frequency(
@@ -230,13 +241,18 @@ def _find_sync_lock(filtered: NDArray, fs: int) -> tuple[int, SyncLock] | None:
 
 def _sync_start_vis_end(spec: ModeSpec, fs: int, lock: SyncLock) -> int:
     """Where a VIS would have ended for an image whose first line's sync
-    is ``lock.first_sync`` (relative to the detector's buffer). Scottie
-    lines start before their sync, so a first line whose start predates
-    the buffer is skipped."""
+    is ``lock.first_sync`` (relative to the detector's buffer).
+
+    A first line whose start predates the buffer is skipped: Scottie
+    lines start before their sync, and phase refinement can leave
+    ``first_sync`` a few samples below zero. Robot 36 skips a line pair,
+    so the first line stays an even (Cr) line.
+    """
     lead = first_sync_offset_samples(spec, fs)
+    step = lock.period * (2 if spec.name == Mode.ROBOT_36 else 1)
     first = lock.first_sync
     while first - lead < 0:
-        first += lock.period
+        first += step
     return int(round(first - lead))
 
 
@@ -755,9 +771,14 @@ def _partial_decode(
 
 #: Maximum audio retained while hunting for a VIS header (IDLE state).
 #: The complete VIS sequence (300 ms leader + 10 ms break + 300 ms
-#: calibration + ~86 ms header bits) totals < 700 ms; 3 s is triple
-#: headroom while keeping the rolling window under ~1.1 MB at 48 kHz.
+#: leader + ten 30 ms bits) is 910 ms; 3 s is triple headroom while
+#: keeping the rolling window under ~1.1 MB at 48 kHz.
 _IDLE_WINDOW_S: float = 3.0
+
+#: After a header with an unknown code, the search resumes this far
+#: before its end, so a real header whose leader overlapped it can
+#: still be found.
+_UNKNOWN_VIS_KEEP_S: float = 0.2
 
 
 @dataclass(frozen=True, slots=True)
@@ -842,6 +863,15 @@ class Decoder:
       lines are present, then auto-resets to IDLE and re-feeds whatever
       audio followed the image (so back-to-back images in one buffer all
       decode).
+
+    With ``sync_start=True`` an image whose VIS was missed can also start
+    from IDLE: every ``_SYNC_CHECK_INTERVAL_S`` the line-sync detector
+    runs on the last ``_SYNC_WINDOW_S`` of audio and, on a lock, the image
+    starts at the first line it holds (``_try_sync_start``). Such an
+    image has no natural end; callers stop it (the RX watchdog) unless
+    all its lines arrive. While it decodes, the VIS hunt goes on
+    (``_watch_for_vis``): a VIS for a known mode abandons it without an
+    ``ImageComplete``, so one ``ImageStarted`` can follow another.
     """
 
     def __init__(
@@ -878,7 +908,7 @@ class Decoder:
         self._mode: Mode | None = None
         self._spec: ModeSpec | None = None
         self._vis_end: int = 0
-        #: Tuning error measured on the VIS leader (AFC), in Hz.
+        #: Tuning error (AFC), in Hz, from the VIS leader or the sync pulses.
         self._offset_hz: float = 0.0
         self._demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ
         self._last_lines: int = 0
@@ -965,8 +995,9 @@ class Decoder:
         """The audio of the image being decoded, or ``None`` when idle.
 
         For a caller that ends the image early (the RX watchdog), so a
-        truncated image can keep its recording like a complete one. The
-        buffer is live: copy it before ``reset()`` or the next ``feed``.
+        truncated image can keep its recording like a complete one.
+        Callers may keep the returned array: the decoder never writes
+        into it (``reset()`` and later feeds only rebind).
         """
         if self._state != _DecoderState.DECODING or self._buffered == 0:
             return None
@@ -979,7 +1010,9 @@ class Decoder:
         is executing on the worker thread.  When the event is set the decoder
         aborts at the next checkpoint (after bandpass, after demodulation,
         after sync detection, or between pixel-decoder rows) and returns an
-        empty event list.  Pass ``None`` to detach the event.
+        empty event list.  The VIS and line-sync searches are not interrupted
+        mid-search; a sync-start lock or a VIS-watch hit found once the
+        event is set is ignored.  Pass ``None`` to detach the event.
         """
         self._cancel = event
 
@@ -1034,8 +1067,7 @@ class Decoder:
         )
         if vis_result is None:
             # No VIS found yet. Trim the buffer to a rolling window so
-            # that long listening sessions don't exhaust memory. The full
-            # VIS sequence is < 700 ms; 3 s is ample headroom.
+            # that long listening sessions don't exhaust memory.
             max_samples = int(_IDLE_WINDOW_S * self._fs)
             if joined.size > max_samples:
                 self._set_buffer(joined[-max_samples:])
@@ -1051,16 +1083,13 @@ class Decoder:
             # emit a DecodeError for this: false VIS detections are expected
             # on low-SNR or silent inputs and should not alarm the user.
             #
-            # M15: keep a small preamble window (200 ms) before the
-            # rejected vis_end so a genuine VIS arriving tightly behind
-            # the noise spike (e.g. signal coming up mid-preamble while a
-            # false detection has just resolved) is still discoverable on
-            # the next feed.  Trimming exactly to vis_end was swallowing
-            # the leading 1900 Hz leader tone of a real VIS that landed
-            # within ~100 ms of a noise-induced false detect.
-            _PREAMBLE_WINDOW_S = 0.2
-            preamble_samples = int(_PREAMBLE_WINDOW_S * self._fs)
-            keep_start = max(0, vis_end - preamble_samples)
+            # M15: keep ``_UNKNOWN_VIS_KEEP_S`` before the rejected
+            # vis_end so a genuine VIS arriving tightly behind the noise
+            # spike is still discoverable on the next feed. Trimming
+            # exactly to vis_end was swallowing the leading 1900 Hz
+            # leader tone of a real VIS that landed within ~100 ms of a
+            # noise-induced false detect.
+            keep_start = max(0, vis_end - int(_UNKNOWN_VIS_KEEP_S * self._fs))
             self._set_buffer(joined[keep_start:])
             return []
 
@@ -1176,7 +1205,17 @@ class Decoder:
             (hist.size - vis_end) / self._fs,
         )
         self._set_buffer(hist)
-        events = self._begin_image(
+        # Keep the VIS hunt going during this image, seeded with the
+        # latest audio so a VIS that just began is caught. Set before
+        # ``_begin_image``: if the image completes there, its reset
+        # clears these, so an image started from the re-fed tail is
+        # never mistaken for this one.
+        self._from_sync_start = True
+        tail = hist[-int(_IDLE_WINDOW_S * self._fs):]
+        self._vis_watch = [tail]
+        self._vis_watch_n = tail.size
+        self._since_vis_watch = 0
+        return self._begin_image(
             hist,
             lock.mode,
             spec.vis_code,
@@ -1184,16 +1223,6 @@ class Decoder:
             lock.offset_hz,
             demod_bandwidth_for_snr(lock.snr_db, spec),
         )
-        # Still decoding this image (it may already have completed from
-        # the history): keep the VIS hunt going, seeded with the latest
-        # audio so a VIS that just began is caught.
-        if self._state == _DecoderState.DECODING:
-            self._from_sync_start = True
-            tail = hist[-int(_IDLE_WINDOW_S * self._fs):]
-            self._vis_watch = [tail]
-            self._vis_watch_n = tail.size
-            self._since_vis_watch = 0
-        return events
 
     def _begin_image(
         self,
