@@ -1062,10 +1062,11 @@ class SettingsDialog(QDialog):
 
         self._weak_signal_check = QCheckBox("Weak-signal mode")
         self._weak_signal_check.setToolTip(
-            "Relaxes VIS leader detection threshold (40% → 25%) and minimum\n"
-            "start-bit duration (20 ms → 15 ms). Use when a signal is audible\n"
-            "in the static but VIS isn't triggering. Trade-off: slightly more\n"
-            "false-positive VIS detections, which reset cleanly to IDLE."
+            "Accept weaker VIS headers in heavy noise. Occasional false VIS\n"
+            "detections clear automatically. If you tune in late or miss the\n"
+            "header in a fade, reception starts from line sync.\n"
+            "Other audio can sometimes trigger a false start. When the signal\n"
+            "stops, the no-progress timeout ends reception of the partial image."
         )
         self._weak_signal_check.setChecked(self._config.rx_weak_signal_mode)
         rx_layout.addRow(self._weak_signal_check)
@@ -1087,12 +1088,13 @@ class SettingsDialog(QDialog):
         rx_layout.addRow("No-progress timeout:", self._watchdog_spin)
 
         self._final_slant_check = QCheckBox(
-            "Apply slant correction to final image (may worsen weak signals)"
+            "Apply slant correction to final image"
         )
         self._final_slant_check.setToolTip(
-            "When enabled, the completed image is re-decoded with slant correction\n"
-            "after transmission. Helpful for clean signals with timing drift; can\n"
-            "corrupt weak or marginal signals. Off by default."
+            "When enabled, the recorded audio is decoded again after the image\n"
+            "completes, refining every line's timing across the whole image.\n"
+            "False sync pulses are ignored, so it is safe on weak signals.\n"
+            "Off by default."
         )
         self._final_slant_check.setChecked(self._config.apply_final_slant_correction)
         rx_layout.addRow(self._final_slant_check)

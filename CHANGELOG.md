@@ -9,6 +9,67 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Automatic frequency correction (AFC) for SSB.** Signals up to about
+  ±170 Hz off frequency decode as well as signals tuned exactly. Without
+  AFC, even a 60 Hz error in either direction affects color and brightness.
+  At 100 Hz or more, the receiver can miss the VIS header.
+- **Join an image in progress.** Turn on Weak-signal mode to receive the
+  rest of an image if you tune in late or a fade hides the VIS header.
+  After about 10 s, the first lines you received appear at the top.
+  If the next image's VIS header arrives before the joined image ends,
+  the joined image is saved before the new one starts.
+  Sync start identified the right mode in all 488 synthetic tests across
+  22 modes, from 20 to −3 dB SNR in a 2500 Hz bandwidth, both on frequency
+  and 90 Hz off. Ten minutes of white noise produced no false starts.
+- **Save audio for partial images.** Turn on "Save audio file alongside
+  each decoded image" to keep the recording even when a fade cuts the
+  image short.
+
+### Changed
+
+- **Less image noise on weak signals.** The pixel filter narrows as signals
+  weaken. At about 8 dB SNR and above, callsigns and other text stay at
+  least as sharp as with the previous filter.
+  In synthetic tests (SNR in a 2500 Hz bandwidth), photo quality improved
+  by about 3.5 dB PSNR at 0–5 dB SNR and 1.5 dB at 10–15 dB. Graphics
+  and text gained about 1–1.5 dB at 0–5 dB and showed little change at
+  10–15 dB. Both gained about 1.5–3 dB at 20–25 dB SNR. On air, two
+  copies of the same Martin M2 image at about 11 dB SNR looked much the
+  same with either filter.
+
+### Fixed
+
+- **Better scan line alignment on weak signals.** Lines stay aligned down
+  to about −1 dB SNR. Images look cleaner at 5–10 dB SNR (2500 Hz
+  bandwidth). At 10 dB, severe tearing disappeared from PD 120 images.
+- **More reliable VIS detection in live reception and WAV files.**
+  With white noise added, all 40 headers decoded at each of 0, −3, and
+  −6 dB SNR (2500 Hz bandwidth), up from 38, 12, and 3, respectively.
+  At −9 dB, about two thirds decoded even at ±150 Hz off frequency.
+  Tests found no false headers in 25,000 three-second samples of image
+  audio across all 22 modes or in eight minutes of noise.
+- **Reception continues through short fades (QSB).** The receiver keeps
+  track of line timing through a fade. This keeps later lines aligned
+  and prevents an early stop at the default 5 s timeout.
+- **Images survive glitches at the sender.** If the sender's sound card
+  skips or repeats a fraction of a second of audio, or its clock
+  wanders, the receiver finds the line timing again within a few lines.
+  Before, the rest of the image smeared and then stopped.
+- **A fade near the end no longer cuts the image short.** Once three
+  quarters of the image is in, the receiver keeps drawing lines to the
+  end. They may be noisy, but the callsign at the bottom is often still
+  readable.
+- **Final slant correction works on weak signals and in Robot 36.**
+  The second pass rejects false sync pulses when refining line timing.
+  This option remains off by default.
+
+### Tooling
+
+- **Added `scripts/weak_signal_bench.py`.** Use it to measure image
+  quality across SNRs and tuning offsets.
+
 ---
 
 ## [0.6.19] — 2026-11-02

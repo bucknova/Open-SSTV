@@ -18,7 +18,8 @@ between "fine" and "slideshow".
 Architecture
 ------------
 ``IncrementalDecoderBase`` owns the common machinery: a bounded sliding
-audio window, sync-candidate harvesting with ``walk_sync_grid``, per-line
+audio window, line timing from the batch decoder's outlier-resistant
+tracker (``core.sync_tracker``), per-line
 window extraction with ``FILTER_MARGIN`` samples of sosfiltfilt padding,
 and audio pruning down to the next expected line's leading edge.
 
@@ -51,14 +52,14 @@ Concrete backends cover every pixel-RGB and YCbCr mode we ship:
 
 Agreement with the batch decoder
 --------------------------------
-Each line window carries ``FILTER_MARGIN = 4096`` samples of sosfiltfilt
-padding on both sides, so the windowed bandpass output matches what the
-batch decoder computes on the full signal (the order-4 Butterworth
-impulse response decays to <1e-10 within ~200 samples).  The decoded
-pixels are *close to* but not byte-identical with ``decode_wav``: the
-live path smooths the IF track with a 3-tap boxcar before sampling (see
-``_try_decode_next``), walks the sync grid instead of slant-fitting it,
-and detects sync candidates on a sliding tail.  Pixel sampling itself is
+Each filtered window uses ``FILTER_MARGIN`` samples of real audio
+on each side. Waiting ``_SETTLE_CYCLES`` after the last scan lets the
+lowpass settle, approximating full-buffer filtering.
+
+Pixels can differ slightly from ``decode_wav`` output. Live decoding
+smooths the IF track with a 3-tap boxcar (``_try_decode_next``) and fixes
+each line's position as it arrives. ``decode_wav`` searches each line
+again using the final fit. For pixel sampling, both paths use
 the one shared implementation, ``demod.sample_pixels`` (Robot 36:
 ``robot36_dsp.sample_scan``).
 """
@@ -70,7 +71,7 @@ import numpy as np
 from PIL import Image
 
 from open_sstv.core import robot36_dsp
-from open_sstv.core.demod import instantaneous_frequency
+from open_sstv.core.demod import DEMOD_BW_DEFAULT_HZ, baseband_frequency
 from open_sstv.core.demod import sample_pixels as _sample_pixels_inc
 from open_sstv.core.dsp_utils import SSTV_BANDPASS_MIN_SAMPLES as _MIN_BP_SAMPLES
 from open_sstv.core.dsp_utils import sstv_bandpass as _bp_window
@@ -84,10 +85,12 @@ from open_sstv.core.robot36_dsp import (
 from open_sstv.core.robot36_dsp import (
     ycbcr_to_rgb as _ycbcr_to_rgb_slowrx,
 )
-from open_sstv.core.sync import (
-    find_sync_candidates,
-    line0_sync_hint,
-    walk_sync_grid,
+from open_sstv.core.sync import line0_sync_hint
+from open_sstv.core.sync_tracker import (
+    SCORE_EDGE_S,
+    LineTracker,
+    locate_peak,
+    sync_score,
 )
 
 if TYPE_CHECKING:
@@ -139,12 +142,10 @@ class IncrementalDecoderBase:
     image rows each sync yields) via a small set of hooks.  The base owns:
 
     * The rolling audio buffer and its absolute-position bookkeeping.
-    * Sync-candidate harvesting (with filter-warm-up lead-in and cross-chunk
-      de-duplication).
-    * Calling ``walk_sync_grid`` to produce stable line positions.
+    * Scoring each sync window with a matched filter and fixing the
+      ``LineTracker`` estimate so decoded rows stay aligned.
     * Waiting for enough post-sync audio to arrive before attempting decode.
-    * Extracting the bandpass-filtered Hilbert envelope for each line
-      window.
+    * Demodulating each line window (``demod.baseband_frequency``).
     * Pruning the buffer once a line is confirmed decoded.
 
     Subclasses implement:
@@ -156,34 +157,33 @@ class IncrementalDecoderBase:
       far behind" and "how far ahead" of the sync we reach.
     * ``_decode_window(inst, sync_in_win, n, grid_index)`` — perform the
       per-line pixel sampling and return a list of ``(row_idx, rgb_row)``
-      tuples.  PD returns two rows per call; Scottie / Martin return one.
-    * ``_rows_per_sync`` — 1 for Scottie / Martin, 2 for PD.
-    * ``_ready_post_sync`` — minimum post-sync offset (in samples) that
-      must be present in the buffer before a line can be decoded.  Usually
-      the end of the last channel's scan.
+      tuples. PD returns two rows. Robot 36 also updates the previous
+      row with missing chroma. Other modes return one row.
+    * ``_rows_per_sync`` gives the row count per sync (2 for PD, otherwise 1).
+    * ``_ready_post_sync`` gives the sample offset from sync to the end of
+      the last scan. Allow extra audio for the demodulator to settle.
     """
 
-    #: Samples of sosfiltfilt padding before/after each pixel region.
-    #: The order-4 Butterworth transient decays to <1e-10 in ~200 samples;
-    #: 4096 makes the windowed filter output match the batch decoder's.
+    #: Real audio on either side of a window isolates sync searches and pixels
+    #: from filter transients. The narrowest lowpass settles in ~8 ms
+    #: (about 400 samples, see ``_SETTLE_CYCLES``).
     FILTER_MARGIN: int = 4096
 
-    #: Width of the rolling tail searched for sync candidates on each
-    #: ``feed()`` call, in line periods.
-    SYNC_SEARCH_LINES: float = 3.0
+    #: Allow ~4 cutoff periods after the last scan to protect the final pixels.
+    #: The order-4 Butterworth impulse response falls below 1e-4 of its peak
+    #: in that time (8 ms at 500 Hz, 2.9 ms at 1400 Hz).
+    _SETTLE_CYCLES: float = 4.0
 
-    #: Two sync candidates within this many samples of each other are
-    #: considered the same pulse (de-duplication across consecutive tails).
-    _DEDUP_RADIUS: int = 100
-
-    #: Tolerance (samples) applied when gating the last line's readiness.
-    #: Floating-point line-period rounding can leave the encoded audio
-    #: a few samples short of the full ``_ready_post_sync`` budget; a 128-
-    #: sample slack (≈2.7 ms at 48 kHz, well under 1 pixel of any mode)
-    #: absorbs that without risking wrong-data decodes on in-progress
-    #: lines (they're gated by the *next* sync arriving, not by this
-    #: threshold).
+    #: Line-period rounding can shorten the final scan by a few samples.
+    #: Allow 128 samples (~2.7 ms at 48 kHz).
     _READY_SLACK_SAMPLES: int = 128
+
+    #: Once this fraction of the lines is in, keep decoding after
+    #: ``signal_lost``. A fade near the end then leaves noisy but often
+    #: readable rows (callsigns usually sit at the bottom) instead of a
+    #: cut-off image. Earlier, stopping lets the watchdog end a false start
+    #: or an abandoned image quickly.
+    _COAST_FRACTION: float = 0.75
 
     #: Number of image rows produced per confirmed sync pulse. Overridden
     #: to 2 by PD (which uses line-pair super-lines).
@@ -195,6 +195,9 @@ class IncrementalDecoderBase:
         fs: int,
         vis_end_abs: int,
         start_abs: int = 0,
+        *,
+        offset_hz: float = 0.0,
+        demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ,
     ) -> None:
         # L (v0.3 audit): a zero/negative rate or line time would
         # surface as a divide-by-zero in ``_line_period_samples`` (or
@@ -208,9 +211,15 @@ class IncrementalDecoderBase:
             )
         self._spec = spec
         self._fs = fs
-        self._vis_end_abs = vis_end_abs
-        #: Absolute position line 0's sync should have (audit D-H1): lets
-        #: the grid walk extrapolate back over a missed line-0/1 sync.
+        #: AFC offset in Hz from the VIS leader or sync pulses. Apply it to
+        #: the sync matched filter and remove it from the IF track.
+        self._offset_hz: float = float(offset_hz)
+        #: Pixel demodulator filter width (``demod.baseband_frequency``).
+        self._demod_bw_hz: float = float(demod_bw_hz)
+        #: Extra samples after the last scan for filter settling (``_SETTLE_CYCLES``).
+        self._settle_samp: int = int(np.ceil(self._SETTLE_CYCLES / self._demod_bw_hz * fs))
+        #: Anchor line 0 at its expected absolute sync position so missing
+        #: sync on line 0 or 1 cannot shift the rows.
         self._line0_abs: float = line0_sync_hint(spec, fs, vis_end_abs)
 
         # Hook for subclass geometry (offsets, channel scan length, etc.).
@@ -229,8 +238,17 @@ class IncrementalDecoderBase:
         self._total_fed: int = 0
 
         # --- Sync state ---
-        self._sync_abs: list[int] = []
-        self._last_search_end_abs: int = start_abs
+        #: The batch and live paths use the same outlier-resistant tracker.
+        self._tracker = LineTracker(self._line_samp, self._line0_abs, fs)
+        #: Fixed absolute sync positions keep decoded rows from moving.
+        self._committed: list[float] = []
+        #: Extra samples for the matched filter's sync and porch plus the
+        #: filter transient at the window edge.
+        self._score_tail: int = (
+            int(round(spec.sync_pulse_ms / 1000.0 * fs))
+            + int(round(spec.sync_porch_ms / 1000.0 * fs))
+            + int(round(SCORE_EDGE_S * fs))
+        )
 
         # --- Image state ---
         # _syncs_consumed counts grid positions turned into image rows;
@@ -263,8 +281,7 @@ class IncrementalDecoderBase:
         Must set ``self._g_lookback`` and ``self._r_lookahead`` (samples
         of audio needed before / after the sync pulse, *including* the
         ``FILTER_MARGIN`` padding on each side), and ``self._ready_post_sync``
-        (the minimum post-sync offset at which a decode attempt makes
-        sense — typically the end of the last channel's scan).
+        (the post-sync offset of the end of the last channel's scan).
 
         Any additional instance attributes needed by ``_decode_window``
         should be populated here too.
@@ -278,10 +295,10 @@ class IncrementalDecoderBase:
         n: int,
         grid_index: int,
     ) -> list[tuple[int, NDArray[np.uint8]]]:
-        """Sample pixels from the bandpass-filtered Hilbert track.
+        """Sample pixels from the line window's demodulated frequency track.
 
         ``grid_index`` is the zero-based index of the sync pulse within the
-        grid produced by ``walk_sync_grid``.  The subclass is responsible
+        line tracker's grid.  The subclass is responsible
         for writing to ``self._image`` and returning the
         ``(row_idx, rgb_row)`` tuples for the UI.
         """
@@ -316,17 +333,16 @@ class IncrementalDecoderBase:
     def feed(self, chunk: NDArray) -> list[tuple[int, NDArray[np.uint8]]]:
         """Feed a new audio chunk.
 
-        Appends ``chunk`` to the internal buffer, searches for new sync
-        pulses in the most-recent ``SYNC_SEARCH_LINES`` of audio, decodes
-        any newly complete lines, then prunes stale audio.
+        Add ``chunk`` to the buffer, update timing for complete sync windows,
+        decode newly available lines, and discard expired audio.
 
         Returns
         -------
         list[tuple[int, NDArray[np.uint8]]]
             ``[(row_index, rgb_row), ...]`` for each line decoded in this
-            call.  PD emits two entries per completed sync; Scottie and
-            Martin emit one.  The list is empty between sync detections or
-            while waiting for enough post-sync audio.
+            call. PD returns two entries per sync. Robot 36 also updates the
+            previous row (see ``_decode_window``). The list is empty until
+            enough audio arrives.
         """
         arr = np.asarray(chunk, dtype=np.float64)
         if arr.ndim != 1 or arr.size == 0:
@@ -350,70 +366,52 @@ class IncrementalDecoderBase:
     # --- Private helpers (shared across all concrete decoders) ---
 
     def _update_syncs(self, current_abs: int) -> None:
-        """Search for new sync candidates from just before the last search end.
+        """Fix line positions as complete sync search windows arrive.
 
-        Two fixes baked in here vs. a naive rolling-tail approach:
+        For line ``k``, allow room for the matched filter and edge margin.
+        Use ``FILTER_MARGIN`` samples of preceding audio to let the bandpass
+        settle before scoring. The peak determines the tracker update.
 
-        **Overlap:** search from ``(last_search_end − line_samp)`` to
-        ``current_abs`` so a sync at a chunk boundary is never skipped.
-
-        **Filter warm-up:** prepend up to ``FILTER_MARGIN`` samples of
-        real audio before the search region so the bandpass filter is
-        fully settled by the time it reaches the first candidate position.
-        Without this, the very first sync (right at ``vis_end``) is
-        detected against a transient filter state and its position can
-        shift vs. the batch decoder.
-
-        The ``_DEDUP_RADIUS`` check handles candidates re-discovered in
-        the overlap region without creating duplicates.
+        After at least ~10 s without consistent sync, stop fixing positions
+        so the RX watchdog can retain the partial image, unless
+        ``_COAST_FRACTION`` of the lines are already in.
         """
-        search_from_abs = max(
-            self._vis_end_abs,
-            self._last_search_end_abs - int(self._line_samp),
-        )
-
-        search_from_buf = max(0, search_from_abs - self._buf_abs_start)
-
-        lead_in = min(self.FILTER_MARGIN, search_from_buf)
-        actual_start = search_from_buf - lead_in
-        tail = self._buf[actual_start:]
-
-        if tail.size < _MIN_BP_SAMPLES:
-            return
-
-        filtered_tail = _bp_window(tail, self._fs)
-        inst_tail = instantaneous_frequency(filtered_tail, self._fs)
-        tail_abs_start = self._buf_abs_start + actual_start
-
-        search_start = lead_in
-
-        cands_rel = find_sync_candidates(
-            inst_tail,
-            self._fs,
-            self._spec.sync_pulse_ms,
-            line_period_samples=self._line_samp,
-            start_idx=search_start,
-        )
-        for c_rel in cands_rel:
-            c_abs = tail_abs_start + c_rel
-            dup = next(
-                (i for i, s in enumerate(self._sync_abs)
-                 if abs(c_abs - s) <= self._DEDUP_RADIUS),
-                None,
-            )
-            if dup is None:
-                self._sync_abs.append(c_abs)
+        coast_from = self._COAST_FRACTION * self._grid_len
+        while len(self._committed) < self._grid_len:
+            k = len(self._committed)
+            if k < coast_from and self._tracker.signal_lost():
+                return
+            lo, hi = self._tracker.search_window(k)
+            lo_i = int(np.floor(lo))
+            hi_i = int(np.ceil(hi)) + 1
+            if hi_i + self._score_tail > current_abs:
+                return
+            # Score a full line period so the tracker can re-acquire
+            # after a timing jump larger than the search window.
+            wlo_i = int(np.floor(self._tracker.wide_window(k)[0]))
+            seg_start = max(self._buf_abs_start, min(lo_i, wlo_i) - self.FILTER_MARGIN)
+            seg_end = min(current_abs, hi_i + self._score_tail + self.FILTER_MARGIN)
+            seg = self._buf[seg_start - self._buf_abs_start : seg_end - self._buf_abs_start]
+            if seg.size < _MIN_BP_SAMPLES or hi_i <= seg_start:
+                # Use the fitted position when the segment is too short to filter.
+                self._tracker.skip(k)
             else:
-                # Re-found in the overlap: prefer the newer estimate. The
-                # first sighting was near the end of its search tail, where
-                # the adaptive threshold's rolling window is truncated; the
-                # re-search has a full window on both sides (this is what
-                # made live line positions jitter by up to ~0.3 ms against
-                # the batch decoder's).
-                self._sync_abs[dup] = c_abs
-
-        self._sync_abs.sort()
-        self._last_search_end_abs = current_abs
+                score = sync_score(
+                    _bp_window(seg, self._fs, self._offset_hz),
+                    self._fs,
+                    self._spec.sync_pulse_ms,
+                    self._spec.sync_porch_ms,
+                    self._offset_hz,
+                )
+                pos, contrast = locate_peak(
+                    score, lo_i - seg_start, hi_i - seg_start
+                )
+                wide = None
+                if wlo_i >= seg_start:
+                    wpos, wq = locate_peak(score, wlo_i - seg_start, hi_i - seg_start)
+                    wide = (seg_start + wpos, wq)
+                self._tracker.observe(k, seg_start + pos, contrast, wide)
+            self._committed.append(self._tracker.position(k))
 
     def _try_decode_next(
         self,
@@ -423,29 +421,26 @@ class IncrementalDecoderBase:
         """Attempt to decode the next pending line.
 
         Returns True if a line was decoded (and more may follow), False if
-        we should stop trying (not enough audio yet, or grid not anchored).
+        the next line's sync isn't committed yet, its audio hasn't all
+        arrived, or it was trimmed away (stall cap).
         """
-        if len(self._sync_abs) < 2:
+        if self._syncs_consumed >= len(self._committed):
             return False
 
-        grid = self._grid()
-
-        if self._syncs_consumed >= len(grid):
-            return False
-
-        sync_in_buf = grid[self._syncs_consumed]
-        sync_abs = self._buf_abs_start + sync_in_buf
+        sync_abs = int(round(self._committed[self._syncs_consumed]))
+        sync_in_buf = sync_abs - self._buf_abs_start
 
         if sync_in_buf < 0:
             return False
 
-        # Wait until the last channel's scan has fully arrived.
-        # (See the Scottie docstring for the last-line edge case —
-        # FILTER_MARGIN is asymmetric on the last sync but the Butterworth
-        # transient is tiny, so the last few pixels remain unaffected.)
-        # ``_READY_SLACK_SAMPLES`` absorbs sub-pixel rounding between the
-        # encoder's integer sample count and our float line-period math.
-        if current_abs < sync_abs + self._ready_post_sync - self._READY_SLACK_SAMPLES:
+        # Allow the lowpass to settle after the last scan. A recording can
+        # end at the final scan, so waive that delay for the last line and
+        # allow for line-period rounding.
+        if self._syncs_consumed < self._grid_len - 1:
+            ready = sync_abs + self._ready_post_sync + self._settle_samp
+        else:
+            ready = sync_abs + self._ready_post_sync - self._READY_SLACK_SAMPLES
+        if current_abs < ready:
             return False
 
         # Extract the decode window.
@@ -456,8 +451,12 @@ class IncrementalDecoderBase:
         if window.size < _MIN_BP_SAMPLES:
             return False
 
-        filtered = _bp_window(window, self._fs)
-        inst = instantaneous_frequency(filtered, self._fs)
+        inst = baseband_frequency(
+            window,
+            self._fs,
+            bandwidth_hz=self._demod_bw_hz,
+            offset_hz=self._offset_hz,
+        )
         n = inst.size
 
         # Short uniform smooth to reduce per-sample IF noise before pixel
@@ -479,35 +478,13 @@ class IncrementalDecoderBase:
         self._syncs_consumed += 1
         return True
 
-    def _grid(self) -> list[int]:
-        """Buffer-relative line grid from all sync candidates so far,
-        anchored on the VIS-derived line-0 slot (audit D-H1)."""
-        return walk_sync_grid(
-            [s - self._buf_abs_start for s in self._sync_abs],
-            self._line_samp,
-            self._grid_len,
-            first_slot_hint=self._line0_abs - self._buf_abs_start,
-        )
-
     def _enforce_stall_cap(self) -> None:
-        """Bound ``_buf`` when a decode stalls (audit #10).
+        """Cap ``_buf`` at 1.5 image durations plus padding if decoding stalls.
 
-        ``_prune`` trims only behind the next expected grid position, so
-        a stalled decode grows without limit in two ways: before the
-        first line ever decodes (``_prune`` early-returns entirely) and
-        after a mid-image signal loss (the prune anchor freezes while
-        dead-carrier audio piles up behind it).  Either way, once we've
-        buffered more than 1.5 image-durations past the anchor the
-        decode is not going to complete from that grid — drop the head
-        and discard sync candidates that fell off the front.
-
-        Consequences are deliberately conservative: rows already
-        decoded stay in the image; if the trim leaves fewer grid
-        positions than ``_syncs_consumed``, ``_try_decode_next``'s
-        bounds check simply stops producing new rows (bounded memory,
-        no corruption), and the caller's watchdog/reset handles the
-        stalled image exactly as it did before — just without the
-        multi-GB memory bill for long headless sessions.
+        After ``signal_lost()``, the next line stops advancing, so ``_prune``
+        cannot release old audio. Keep decoded rows and discard excess audio.
+        If the next line has expired, ``_try_decode_next`` returns False until
+        the watchdog ends the image.
         """
         cap = (
             int(self._grid_len * self._line_samp * 1.5)
@@ -519,31 +496,27 @@ class IncrementalDecoderBase:
         drop = len(self._buf) - cap
         self._buf = self._buf[drop:]
         self._buf_abs_start += drop
-        self._sync_abs = [s for s in self._sync_abs if s >= self._buf_abs_start]
 
     def _prune(self) -> None:
         """Trim audio we no longer need.
 
-        After decoding a grid position, audio before
-        ``next_sync − g_lookback`` can never be needed again.  We leave
-        ``FILTER_MARGIN`` padding in place so the next decode window has
-        a clean filter startup.
+        Keep ``g_lookback`` samples before the next line's sync and
+        ``FILTER_MARGIN`` before the next full-period sync search
+        (``LineTracker.wide_window``). Both windows include
+        ``FILTER_MARGIN`` for filter startup. Earlier audio can be discarded.
         """
-        if self._syncs_consumed == 0 or not self._sync_abs:
+        if self._syncs_consumed == 0:
             return
-
-        cands_in_buf = [s - self._buf_abs_start for s in self._sync_abs]
-        grid = self._grid()
-
-        if self._syncs_consumed < len(grid):
-            next_sync_in_buf = grid[self._syncs_consumed]
+        if self._syncs_consumed < len(self._committed):
+            next_sync = self._committed[self._syncs_consumed]
         else:
-            next_sync_in_buf = (
-                int(cands_in_buf[-1] + self._line_samp) if cands_in_buf else 0
-            )
-
-        prune_to = max(0, next_sync_in_buf - self._g_lookback)
-        if prune_to > 0 and prune_to <= len(self._buf):
+            next_sync = self._tracker.position(self._syncs_consumed)
+        keep_from = next_sync - self._g_lookback
+        if len(self._committed) < self._grid_len:
+            lo, _ = self._tracker.wide_window(len(self._committed))
+            keep_from = min(keep_from, lo - self.FILTER_MARGIN)
+        prune_to = int(keep_from) - self._buf_abs_start
+        if 0 < prune_to <= len(self._buf):
             self._buf = self._buf[prune_to:]
             self._buf_abs_start += prune_to
 
@@ -567,13 +540,19 @@ class ScottieIncrementalDecoder(IncrementalDecoderBase):
         fs: int,
         vis_end_abs: int,
         start_abs: int = 0,
+        *,
+        offset_hz: float = 0.0,
+        demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ,
     ) -> None:
         if spec.sync_position != SyncPosition.BEFORE_RED:
             raise ValueError(
                 f"ScottieIncrementalDecoder only handles BEFORE_RED modes "
                 f"(got {spec.name!r} with sync_position={spec.sync_position!r})"
             )
-        super().__init__(spec, fs, vis_end_abs, start_abs)
+        super().__init__(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
 
     def _compute_timing(self, spec: ModeSpec, fs: int) -> None:
         sync_ms = spec.sync_pulse_ms
@@ -595,10 +574,6 @@ class ScottieIncrementalDecoder(IncrementalDecoderBase):
         self._g_lookback: int = int(abs(g_start_ms) / 1000.0 * fs) + self.FILTER_MARGIN
         self._r_lookahead: int = int(r_end_ms / 1000.0 * fs) + self.FILTER_MARGIN
 
-        # Gate on the R scan END (not r_lookahead) so the final line is not
-        # starved of the trailing FILTER_MARGIN that the audio stream never
-        # supplies.  The Butterworth transient decays to <1e-10 in ~200
-        # samples, so the last few pixels are unaffected in practice.
         self._ready_post_sync: int = int(self._r_offset + self._scan_samp)
 
     def _decode_window(
@@ -646,13 +621,19 @@ class MartinIncrementalDecoder(IncrementalDecoderBase):
         fs: int,
         vis_end_abs: int,
         start_abs: int = 0,
+        *,
+        offset_hz: float = 0.0,
+        demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ,
     ) -> None:
         if spec.sync_position != SyncPosition.LINE_START:
             raise ValueError(
                 f"MartinIncrementalDecoder only handles LINE_START modes "
                 f"(got {spec.name!r} with sync_position={spec.sync_position!r})"
             )
-        super().__init__(spec, fs, vis_end_abs, start_abs)
+        super().__init__(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
 
     def _compute_timing(self, spec: ModeSpec, fs: int) -> None:
         sync_ms = spec.sync_pulse_ms
@@ -716,13 +697,19 @@ class WraaseIncrementalDecoder(IncrementalDecoderBase):
         fs: int,
         vis_end_abs: int,
         start_abs: int = 0,
+        *,
+        offset_hz: float = 0.0,
+        demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ,
     ) -> None:
         if spec.sync_position != SyncPosition.LINE_START:
             raise ValueError(
                 f"WraaseIncrementalDecoder only handles LINE_START modes "
                 f"(got {spec.name!r} with sync_position={spec.sync_position!r})"
             )
-        super().__init__(spec, fs, vis_end_abs, start_abs)
+        super().__init__(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
 
     def _compute_timing(self, spec: ModeSpec, fs: int) -> None:
         sync_ms = spec.sync_pulse_ms
@@ -785,13 +772,19 @@ class PasokonIncrementalDecoder(IncrementalDecoderBase):
         fs: int,
         vis_end_abs: int,
         start_abs: int = 0,
+        *,
+        offset_hz: float = 0.0,
+        demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ,
     ) -> None:
         if spec.sync_position != SyncPosition.LINE_START:
             raise ValueError(
                 f"PasokonIncrementalDecoder only handles LINE_START modes "
                 f"(got {spec.name!r} with sync_position={spec.sync_position!r})"
             )
-        super().__init__(spec, fs, vis_end_abs, start_abs)
+        super().__init__(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
 
     def _compute_timing(self, spec: ModeSpec, fs: int) -> None:
         sync_ms = spec.sync_pulse_ms
@@ -866,13 +859,19 @@ class PDIncrementalDecoder(IncrementalDecoderBase):
         fs: int,
         vis_end_abs: int,
         start_abs: int = 0,
+        *,
+        offset_hz: float = 0.0,
+        demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ,
     ) -> None:
         if spec.sync_position != SyncPosition.LINE_START:
             raise ValueError(
                 f"PDIncrementalDecoder only handles LINE_START modes "
                 f"(got {spec.name!r} with sync_position={spec.sync_position!r})"
             )
-        super().__init__(spec, fs, vis_end_abs, start_abs)
+        super().__init__(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
 
     def _compute_timing(self, spec: ModeSpec, fs: int) -> None:
         sync_ms = spec.sync_pulse_ms
@@ -961,8 +960,8 @@ class PDIncrementalDecoder(IncrementalDecoderBase):
 #   1. **Single-sample reads with a small local mean** (not a
 #      windowed-central-60 % median).  slowrx reads one FFT-peak
 #      frequency per pixel at the pixel centre; we approximate with a
-#      5-sample mean of the Hilbert-derived instantaneous frequency
-#      centred on each pixel.  That absorbs per-sample Hilbert noise
+#      5-sample mean of the demodulated frequency track centred on
+#      each pixel.  That absorbs per-sample demodulator noise
 #      without pulling in neighbouring pixels or the chroma→sync
 #      transition at the right edge.
 #   2. **Nearest-neighbour chroma upsampling** (row-copy from the
@@ -1004,9 +1003,8 @@ class Robot36IncrementalDecoder(IncrementalDecoderBase):
     Y plus best-available chroma.  Row N is emitted as soon as its sync
     is processed; when row N+1's sync later arrives, row N's missing-
     chroma plane is back-filled from row N+1 and the row is re-emitted.
-    That re-emission produces a momentarily monotonicity break in
-    ``lines_decoded`` (N+1 then N), but ``get_image()`` always returns
-    a self-consistent snapshot so the UI just redraws row N.
+    ``feed()`` returns row N+1 followed by the updated row N.
+    ``get_image()`` includes both updates, so the UI can redraw row N.
     """
 
     _rows_per_sync: int = 1
@@ -1017,6 +1015,9 @@ class Robot36IncrementalDecoder(IncrementalDecoderBase):
         fs: int,
         vis_end_abs: int,
         start_abs: int = 0,
+        *,
+        offset_hz: float = 0.0,
+        demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ,
     ) -> None:
         if spec.sync_position != SyncPosition.LINE_START:
             raise ValueError(
@@ -1024,7 +1025,10 @@ class Robot36IncrementalDecoder(IncrementalDecoderBase):
                 f"modes (got {spec.name!r} with "
                 f"sync_position={spec.sync_position!r})"
             )
-        super().__init__(spec, fs, vis_end_abs, start_abs)
+        super().__init__(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
         h = self._grid_len
         w = spec.width
         self._y_plane: NDArray[np.uint8] = np.zeros((h, w), dtype=np.uint8)
@@ -1138,8 +1142,15 @@ def make_incremental_decoder(
     fs: int,
     vis_end_abs: int,
     start_abs: int = 0,
+    *,
+    offset_hz: float = 0.0,
+    demod_bw_hz: float = DEMOD_BW_DEFAULT_HZ,
 ) -> IncrementalDecoderBase | None:
     """Return an appropriate incremental decoder for ``spec``, or ``None``.
+
+    ``offset_hz`` is the AFC offset from ``vis.detect_vis_afc`` or line sync.
+    ``demod_bw_hz`` is the pixel filter width calculated from the measured
+    SNR by ``demod.demod_bandwidth_for_snr``.
 
     Returns ``None`` only if ``spec.name`` is a mode we don't recognise.
     All modes currently in ``Mode`` are covered: Scottie, Martin, PD,
@@ -1147,17 +1158,35 @@ def make_incremental_decoder(
     """
     mode = spec.name
     if mode in _SCOTTIE_MODES:
-        return ScottieIncrementalDecoder(spec, fs, vis_end_abs, start_abs)
+        return ScottieIncrementalDecoder(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
     if mode in _MARTIN_MODES:
-        return MartinIncrementalDecoder(spec, fs, vis_end_abs, start_abs)
+        return MartinIncrementalDecoder(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
     if mode in _PD_MODES:
-        return PDIncrementalDecoder(spec, fs, vis_end_abs, start_abs)
+        return PDIncrementalDecoder(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
     if mode in _WRAASE_MODES:
-        return WraaseIncrementalDecoder(spec, fs, vis_end_abs, start_abs)
+        return WraaseIncrementalDecoder(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
     if mode in _PASOKON_MODES:
-        return PasokonIncrementalDecoder(spec, fs, vis_end_abs, start_abs)
+        return PasokonIncrementalDecoder(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
     if mode == Mode.ROBOT_36:
-        return Robot36IncrementalDecoder(spec, fs, vis_end_abs, start_abs)
+        return Robot36IncrementalDecoder(
+            spec, fs, vis_end_abs, start_abs,
+            offset_hz=offset_hz, demod_bw_hz=demod_bw_hz,
+        )
     return None
 
 

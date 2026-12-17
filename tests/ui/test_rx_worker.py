@@ -17,6 +17,7 @@ from PIL import Image
 from open_sstv.core.decoder import (
     DecodeError,
     ImageComplete,
+    ImageInterrupted,
     ImageProgress,
     ImageStarted,
 )
@@ -497,13 +498,13 @@ def test_set_incremental_decode_round_trip(qapp) -> None:
     assert d2._incremental_decode is True
 
 
-# === Robot 36 slant-correction skip (H-03) ===
+# === Robot 36 final re-decode ===
 
 
-def test_final_slant_skips_robot36_keeps_progressive(qapp) -> None:
-    """With final_slant_correction=True and mode=ROBOT_36, decode_wav must
-    NOT be called — the incremental and batch Robot 36 paths use different
-    color pipelines and mixing them would silently degrade image quality.
+def test_final_slant_redecodes_robot36(qapp) -> None:
+    """Robot 36 gets the final re-decode like every other mode: the
+    whole-image line fit (``sync_tracker``) covers it, and the live and
+    batch paths share one colour pipeline (``core.robot36_dsp``).
     """
     worker = RxWorker(sample_rate=48_000, flush_samples=1, final_slant_correction=True)
     prog_image = Image.new("RGB", (320, 240), color=(10, 20, 30))
@@ -519,13 +520,19 @@ def test_final_slant_skips_robot36_keeps_progressive(qapp) -> None:
 
     log = _record_signals(worker)
 
-    with patch("open_sstv.ui.workers.decode_wav") as mock_dw:
+    final_image = Image.new("RGB", (320, 240), color=(200, 100, 50))
+    decode_result = MagicMock()
+    decode_result.mode = Mode.ROBOT_36
+    decode_result.image = final_image
+    with patch(
+        "open_sstv.ui.workers.decode_wav", return_value=decode_result
+    ) as mock_dw:
         worker.feed_chunk(np.zeros(10, dtype=np.float32))
 
-    mock_dw.assert_not_called()
+    mock_dw.assert_called_once_with(raw_audio, 48_000)
     assert len(log["image_complete"]) == 1
     img, mode, code = log["image_complete"][0]
-    assert img is prog_image
+    assert img is final_image
     assert mode == Mode.ROBOT_36
 
 
@@ -599,6 +606,102 @@ class TestRxWatchdog:
         assert worker._decoding is False
         assert worker._decoding_mode is None
         worker._decoder.reset.assert_called_once()
+
+    def test_watchdog_keeps_the_partial_images_audio(self, qapp) -> None:
+        """A truncated image gets its recording like a complete one:
+        ``rx_audio_ready`` carries the decoder's buffer (not a copy: it
+        can be hundreds of MB), before the ``image_complete`` it is
+        paired with."""
+        import time
+
+        from open_sstv.ui.workers import _RX_WATCHDOG_LINE_FLOOR_S
+
+        worker = RxWorker(sample_rate=48_000, flush_samples=1)
+        prog_image = Image.new("RGB", (320, 256), (10, 20, 30))
+        recorded = np.arange(4800, dtype=np.float64)
+        worker._decoder = MagicMock()
+        worker._decoder.partial_buffer.return_value = recorded
+        worker._decoder.feed.side_effect = [
+            [
+                ImageStarted(mode=Mode.SCOTTIE_S2, vis_code=56),
+                ImageProgress(
+                    image=prog_image,
+                    mode=Mode.SCOTTIE_S2,
+                    vis_code=56,
+                    lines_decoded=60,
+                    lines_total=256,
+                ),
+            ],
+            [],
+        ]
+        order: list[str] = []
+        audio: list[tuple] = []
+        worker.rx_audio_ready.connect(
+            lambda a, m, v, sr: (order.append("audio"), audio.append((a, m, v, sr)))
+        )
+        worker.image_complete.connect(lambda *_: order.append("image"))
+
+        worker.feed_chunk(np.zeros(10, dtype=np.float32))
+        worker._last_progress_time = time.monotonic() - (
+            _RX_WATCHDOG_LINE_FLOOR_S + 10.0
+        )
+        worker.feed_chunk(np.zeros(10, dtype=np.float32))
+
+        assert order == ["audio", "image"]
+        arr, mode, vis, sr = audio[0]
+        assert arr is recorded
+        assert (mode, vis, sr) == (Mode.SCOTTIE_S2, 56, 48_000)
+
+    @pytest.mark.parametrize(("lines", "kept"), [(60, True), (3, False)])
+    def test_vis_takeover_keeps_the_sync_start_image(self, qapp, lines, kept) -> None:
+        """When a VIS header interrupts a sync-start image, the partial
+        image and its recording go to the gallery, as on a watchdog trip,
+        before the new image starts. A few lines is a false start and is
+        dropped."""
+        worker = RxWorker(sample_rate=48_000, flush_samples=1)
+        prog_image = Image.new("RGB", (320, 256), (10, 20, 30))
+        recorded = np.arange(4800, dtype=np.float64)
+        worker._decoder = MagicMock()
+        worker._decoder.feed.side_effect = [
+            [
+                ImageStarted(mode=Mode.SCOTTIE_DX, vis_code=76),
+                ImageProgress(
+                    image=prog_image,
+                    mode=Mode.SCOTTIE_DX,
+                    vis_code=76,
+                    lines_decoded=lines,
+                    lines_total=256,
+                ),
+            ],
+            [
+                ImageInterrupted(mode=Mode.SCOTTIE_DX, vis_code=76, audio=recorded),
+                ImageStarted(mode=Mode.MARTIN_M2, vis_code=40),
+            ],
+        ]
+        order: list[str] = []
+        audio: list[tuple] = []
+        images: list[tuple] = []
+        worker.rx_audio_ready.connect(
+            lambda a, m, v, sr: (order.append("audio"), audio.append((a, m, v)))
+        )
+        worker.image_complete.connect(
+            lambda img, m, v: (order.append("image"), images.append((img, m, v)))
+        )
+        worker.image_started.connect(lambda m, v: order.append(f"start {m.value}"))
+
+        worker.feed_chunk(np.zeros(10, dtype=np.float32))
+        worker.feed_chunk(np.zeros(10, dtype=np.float32))
+
+        if kept:
+            assert order == ["start scottie_dx", "audio", "image", "start martin_m2"]
+            assert audio[0][0] is recorded
+            assert audio[0][1:] == (Mode.SCOTTIE_DX, 76)
+            assert images[0] == (prog_image, Mode.SCOTTIE_DX, 76)
+        else:
+            assert order == ["start scottie_dx", "start martin_m2"]
+        assert worker._decoding
+        assert worker._decoding_mode == Mode.MARTIN_M2
+        assert worker._last_progress_image is None
 
     def test_watchdog_trips_on_total_elapsed(self, qapp) -> None:
         """Catches the case where lines trickle in but the total

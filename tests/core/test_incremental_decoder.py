@@ -89,7 +89,7 @@ def test_incremental_decoder_emits_lines_progressively() -> None:
     pos = 0
     while pos < len(audio):
         chunk = audio[pos : pos + CHUNK]
-        for row_idx, rgb in inc.feed(chunk):
+        for row_idx, _rgb in inc.feed(chunk):
             rows_seen.append(row_idx)
         pos += CHUNK
 
@@ -145,16 +145,17 @@ def test_incremental_vs_batch_pixel_quality_scottie_s1() -> None:
     """ScottieS1IncrementalDecoder produces a high-quality image on a clean signal.
 
     Compares the incremental decoder against the batch *progressive* path
-    (``Decoder`` with ``incremental_decode=False``), which also
-    uses ``walk_sync_grid``.
+    (``Decoder`` with ``incremental_decode=False``), which runs the same
+    line tracker unrefined.
 
     **Why byte-exact comparison is not expected:**
 
-    Both paths use ``walk_sync_grid`` but with different candidate sources:
-    the batch path collects ALL candidates from the full growing buffer in a
-    single pass; the incremental path collects candidates from rolling windows.
-    Minor differences in the candidate sets cause the walk grids to differ
-    slightly, leading to sub-pixel position offsets at a small number of rows.
+    Both paths run the line tracker but score the sync on different
+    audio spans: the batch path filters the full growing buffer in a
+    single pass; the incremental path filters a window per line. The
+    filter edges differ slightly, which can move a peak by a fraction of
+    a sample and leads to sub-pixel position offsets at a small number of
+    rows.
     These differences manifest as large per-pixel diffs (~150 LSB) at channel
     boundaries (where frequency transitions from scan→porch are sharp) but are
     invisible to the human eye — they affect < 0.5% of pixel channels.
@@ -168,7 +169,7 @@ def test_incremental_vs_batch_pixel_quality_scottie_s1() -> None:
     img = _make_gradient_256()
     audio = _encode_scottie_s1(img, fs)
 
-    # --- Batch progressive decode (walk_sync_grid on full signal) ---
+    # --- Batch progressive decode (line tracker on the full signal) ---
     dec = Decoder(fs, incremental_decode=False)
     batch_events: list = []
     CHUNK = 96_000
@@ -187,14 +188,22 @@ def test_incremental_vs_batch_pixel_quality_scottie_s1() -> None:
     spec: ModeSpec = MODE_TABLE[Mode.SCOTTIE_S1]
 
     from open_sstv.core.decoder import _bandpass
-    from open_sstv.core.vis import detect_vis
+    from open_sstv.core.demod import demod_bandwidth_for_snr
+    from open_sstv.core.vis import detect_vis_afc
 
     filtered = _bandpass(audio, fs)
-    vis_result = detect_vis(filtered, fs)
+    vis_result = detect_vis_afc(filtered, fs)
     assert vis_result is not None
-    _, vis_end = vis_result
 
-    inc = ScottieS1IncrementalDecoder(spec, fs, vis_end_abs=vis_end, start_abs=0)
+    # Same demodulator filter width as the batch path picks from the
+    # header's SNR.
+    inc = ScottieS1IncrementalDecoder(
+        spec,
+        fs,
+        vis_end_abs=vis_result.end,
+        start_abs=0,
+        demod_bw_hz=demod_bandwidth_for_snr(vis_result.snr_db, spec),
+    )
 
     pos = 0
     while pos < len(audio):
@@ -423,10 +432,11 @@ def test_decoder_incremental_routes_line_start_modes(mode: Mode) -> None:
 def test_incremental_pixel_quality_martin(mode: Mode) -> None:
     """Incremental Martin produces visually equivalent output to batch.
 
-    Same tolerance rationale as the Scottie S1 test: walk_sync_grid fed
-    from rolling windows vs. the full signal can pick slightly different
-    candidate sets, so we allow < 1 % of channels to differ by more than
-    5 LSB rather than requiring byte-for-byte equality.
+    Same tolerance rationale as the Scottie S1 test: the line tracker
+    scoring per-line windows vs. the full signal can place a peak a
+    fraction of a sample differently, so we allow < 1 % of channels to
+    differ by more than 5 LSB rather than requiring byte-for-byte
+    equality.
     """
     fs = 48_000
     spec = MODE_TABLE[mode]
@@ -917,3 +927,48 @@ def test_robot36_incremental_progress_is_monotonic() -> None:
 
     # Sanity: we should have decoded some lines.
     assert len(progress_events) > 0, "no ImageProgress events — Robot 36 per-line not decoding"
+
+
+@pytest.mark.parametrize("mode", [Mode.MARTIN_M2, Mode.ROBOT_36, Mode.PD_50])
+def test_incremental_chunk_size_does_not_change_rows(mode: Mode) -> None:
+    """A line must not decode until the demod lowpass has settled past its
+    last scan: cut any earlier and the filter's edge transient wrecks the
+    row's last pixels. Fed in tiny chunks, every row would be decoded the
+    moment its scan arrived, so the rows must match a one-shot feed.
+
+    Not byte-exact: per-window sync scoring can move a committed sync by
+    a fraction of a sample, flipping its rounding and moving a
+    sync/porch edge pixel by a few levels. An edge transient shows up as
+    a ~200-level error.
+    """
+    from open_sstv.core.decoder import _bandpass
+    from open_sstv.core.incremental_decoder import make_incremental_decoder
+    from open_sstv.core.vis import detect_vis_afc
+
+    fs = 48_000
+    spec = MODE_TABLE[mode]
+    img = _solid_image(spec.width, spec.display_height)
+    audio = encode(img, mode, sample_rate=fs).astype(np.float64) / 32768.0
+    vis = detect_vis_afc(_bandpass(audio, fs), fs)
+    assert vis is not None
+
+    one_shot = make_incremental_decoder(spec, fs, vis.end)
+    assert one_shot is not None
+    one_shot.feed(audio)
+
+    # The first 30 lines in 37-sample chunks: none is the image's last
+    # line, which has its own gate (a recording may end with it).
+    stop = vis.end + int(30 * spec.line_time_ms / 1000.0 * fs)
+    chunked = make_incremental_decoder(spec, fs, vis.end)
+    assert chunked is not None
+    for pos in range(0, stop, 37):
+        chunked.feed(audio[pos : min(pos + 37, stop)])
+
+    rows = chunked.lines_decoded
+    assert rows >= 20
+    # Robot 36 back-fills a row's chroma from the next one: compare only
+    # rows whose neighbour is in too.
+    rows -= 1
+    a = np.asarray(one_shot.get_image())[:rows].astype(int)
+    b = np.asarray(chunked.get_image())[:rows].astype(int)
+    assert int(np.abs(a - b).max()) <= 16

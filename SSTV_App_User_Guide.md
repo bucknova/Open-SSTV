@@ -100,7 +100,8 @@ Key features at a glance:
 - **Audio device selection** with adjustable input/output gain
 - **Image gallery** showing the 20 most-recent decoded images
 - **Auto-save** option for received images
-- **Slant correction** — compensates for TX/RX sound card clock drift
+- **Automatic slant correction** compensates for differences in sound card clock rates in every decode
+- **Automatic frequency correction (AFC)** corrects SSB tuning errors up to about ±170 Hz
 - **Headless CLI tools** for encoding and decoding WAV files (suitable for Raspberry Pi or CI pipelines)
 
 ---
@@ -261,7 +262,7 @@ The image appears in the preview area line by line as it is decoded. Undecoded l
 
 When decoding completes, the status shows "Decode complete" and the finished image is added to the gallery strip. The decoder then automatically resets to hunt for the next VIS header, so you can receive multiple images in succession without any manual intervention.
 
-The app includes automatic **slant correction**: if the transmitting and receiving sound cards have slightly different clock rates (which is common and causes the decoded image to lean to one side), the decoder fits a line through the detected sync pulse positions and compensates for the drift. This produces a straight image even with imperfect clocks.
+If the two stations’ sound cards run at slightly different rates, the image can lean to one side. During reception, the decoder fits a straight line to the sync pulse positions, ignoring false detections caused by noise. The slope gives the time per scan line, so the decoder can correct for clock drift as the image arrives.
 
 ### 7.3 The Image Gallery
 
@@ -611,8 +612,8 @@ Open the settings dialog via **File > Settings** (or the menu shortcut). It has 
 | Output Gain | Digital gain for transmitted audio, 0–100% (extend to 200% with overdrive) | 100% |
 | Enable overdrive | Expands TX Output Gain ceiling from 100% to 200% | Off |
 | Test Tone | Transmit a 700 Hz + 1900 Hz two-tone signal for 5 s (enabled whenever no transmission is already in flight — no rig connection required) | — |
-| Weak-signal mode | Relaxes VIS leader detection (40% → 25%) and start-bit minimum (20 ms → 15 ms) | Off |
-| Apply slant correction to final image | Re-decodes the completed image with a global least-squares timing correction. Helpful for clean signals with clock drift; can corrupt weak/marginal signals. | Off |
+| Weak-signal mode | Lowers the minimum VIS leader presence from 35% to 20% and the minimum start-bit duration from 17 ms to 15 ms. | Off |
+| Apply slant correction to final image | Decode the recorded audio again to refine line timing across the entire image. | Off |
 | Per-line incremental decode (all modes) | Decodes each scan line as its sync pulse arrives instead of reprocessing the full audio buffer on every flush. Default since v0.1.24. Uncheck to fall back to the legacy batch decoder. | On |
 
 **TX gain calibration workflow:** Raise Output Gain → click Test Tone → watch your radio's ALC meter → adjust Output Gain up or down → repeat until ALC just barely flickers on peaks. The gain slider remains live while the tone is playing so you can tune without stopping. For typical IC-7300 / USB-audio setups, ~10–15% is the sweet spot. Test Tone doesn't require a rig connection — VOX/manual-PTT operators can use it too; watch the radio's own ALC meter and key it however you normally key transmissions (rigctld/serial PTT, or your radio's VOX detecting the tone).
@@ -621,9 +622,9 @@ Open the settings dialog via **File > Settings** (or the menu shortcut). It has 
 
 > **IC-7300 note:** The radio has its own audio input level control at **Menu → SET → Connectors → USB MOD Level**. The factory default (around 50%) is fine for most setups — you generally don't need to change it. Adjust the app's Output Gain slider and your computer's system output volume first; only touch USB MOD Level if you are recalibrating from scratch.
 
-**Weak-signal RX mode:** Tick "Weak-signal mode" if you can hear an SSTV signal in the static but VIS decoding never triggers. This relaxes two internal detection thresholds (leader presence fraction 40% → 25%, minimum start-bit duration 20 ms → 15 ms) so faint or intermittently fading signals can lock on. The trade-off is slightly more false-positive VIS detections; these reset cleanly to IDLE and don't produce decode errors.
+**Weak-signal mode** can help if you hear a faint SSTV signal but decoding doesn't start. Lower thresholds also increase the chance of false VIS detections.
 
-**Apply slant correction to final image:** After a complete image is received, the app normally uses the progressive decode result as-is. With this option enabled, a second single-pass decode runs over the full retained audio buffer and applies a global least-squares timing correction (slant correction) to compensate for slight clock-drift between the transmitting station's soundcard and yours. This can straighten images that arrive slightly skewed. However, on weak or noisy signals the correction algorithm has no outlier rejection — false-positive sync detections corrupt the timing fit and produce a result *worse* than the progressive image. Leave this off unless you are receiving strong, clean signals from a station with a known timing drift problem.
+**Apply slant correction to final image** is off by default. To refine line timing after reception, enable it under Settings → Audio → Receive. The second pass uses sync pulses from the entire recording and filters out false detections in the same way as the live decode. You can use it on weak signals in all modes, including Robot 36.
 
 **Per-line incremental decode (all modes):** The default decoder since v0.1.24. Instead of reprocessing the full growing audio buffer on every flush (O(N²) CPU), this path decodes each scan line as soon as its sync pulse arrives — roughly 50× less CPU on long modes like Martin M1. All 22 supported modes are covered: Scottie, Martin, PD, Wraase SC2, Pasokon, and Robot 36. Robot 36 uses the shared `core.robot36_dsp` sampling and colour-conversion helpers, which are also used by the buffered decoder. The streaming and buffered paths still differ in how they acquire and process the signal. The legacy batch decoder is still available as a fallback — uncheck this box if a decode looks wrong and file a bug with the saved audio.
 
@@ -1005,7 +1006,8 @@ If either file is missing or empty, the app creates it with default values on fi
 
 - A moderate slant is normal and should be corrected automatically. Severe slant may indicate a very large sample rate mismatch between your sound card and the transmitting station.
 - Garbled images can result from interference, weak signals, or multipath. Try again with a stronger signal.
-- Wrong colors may indicate a mode mismatch. The app auto-detects mode via the VIS header, but if the VIS was corrupted by noise, the wrong decoder may be applied. Try decoding from a saved WAV file using `open-sstv-decode`.
+- If the colors look wrong, check your tuning. AFC corrects offsets up to about ±170 Hz. For larger errors, retune the radio.
+- If the colors are still wrong, check the mode. Noise in the VIS header can cause a mode mismatch. Try decoding a saved WAV file with `open-sstv-decode`.
 - If you are receiving from a station using an unusual Robot 36 variant, the app auto-detects between the two common Robot 36 layouts (PySSTV single-line and canonical broadcast line-pair).
 
 **I deleted a default template and want it back**
@@ -1086,7 +1088,8 @@ If either file is missing or empty, the app creates it with default values on fi
 
 **Signal audible but VIS never triggers (no decode starts)**
 
-- Tick **Weak-signal mode** in **Settings → Audio → Receive**. This relaxes the VIS leader detection threshold from 40% to 25% and the start-bit minimum from 20 ms to 15 ms — useful for marginal QSOs, strong multipath, or acoustic coupling through a speaker. The trade-off is occasional false-positive VIS detections that reset cleanly.
+- Check your tuning. AFC corrects errors up to about ±170 Hz. If you're farther off frequency, retune the radio so the receiver can detect the VIS header.
+- For a faint signal, enable Weak-signal mode under Settings → Audio → Receive.
 - Confirm your audio input device and input gain are set correctly (audio levels are visible in the OS sound meter).
 - Make sure the signal is in the SSTV audio passband: SSTV uses roughly 1100–2300 Hz. If the radio is in LSB, the signal may be inverted — try USB instead.
 
