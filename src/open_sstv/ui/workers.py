@@ -1894,8 +1894,7 @@ class RxWorker(QObject):
             sample_rate,
             weak_signal=weak_signal,
             incremental_decode=incremental_decode,
-            # Weak-signal mode also starts images whose VIS was missed,
-            # from their line sync (``sync_detect``).
+            # Use line sync (``sync_detect``) if Weak-signal mode is on and VIS fails.
             sync_start=weak_signal,
         )
         self._decoder.set_cancel_event(self._cancel_event)
@@ -1954,8 +1953,7 @@ class RxWorker(QObject):
 
     @Slot(bool)
     def set_weak_signal(self, enabled: bool) -> None:
-        """Enable or disable weak-signal mode: relaxed VIS detection plus
-        sync start (images started from line sync when the VIS is missed).
+        """Toggle relaxed VIS detection, sync start, and VIS takeover.
 
         Decorated ``@Slot(bool)`` so the GUI thread can dispatch this
         via a queued signal connection, guaranteeing the decoder rebuild
@@ -2002,10 +2000,9 @@ class RxWorker(QObject):
 
         When *enabled* is ``True``, ``_dispatch`` runs ``decode_wav`` on the
         retained raw buffer after a complete image and uses the result if the
-        mode matches.  ``decode_wav`` refines every line's timing against a
-        robust fit over the whole image (``core.sync_tracker``), so early
-        rows get the precision the live path only reaches later in the
-        image.  Off by default (progressive decode is used as-is).
+        mode matches. ``decode_wav`` uses a whole-image fit (``core.sync_tracker``)
+        to refine timing even for early rows. By default, the progressive
+        image is retained.
 
         Decorated ``@Slot(bool)`` (OP-09) so MainWindow can dispatch via a
         queued signal connection, keeping the "all config changes run on
@@ -2350,10 +2347,9 @@ class RxWorker(QObject):
            configurable (default 5 s) via Settings → Receive so
            operators can tune it for their propagation conditions.
 
-        On trip, emit ``rx_audio_ready`` with the partial recording and
-        then a truncated ``image_complete`` carrying whatever lines were
-        decoded, so the partial image reaches the gallery; then call
-        ``_decoder.reset()`` and return the worker to IDLE.
+        On timeout, emit ``rx_audio_ready`` before ``image_complete`` so the
+        gallery receives the partial image with its recording. Call
+        ``_decoder.reset()`` and return to IDLE.
         """
         if self._decoding_mode is None:
             # Shouldn't happen — _decoding is True but no mode recorded.
@@ -2407,11 +2403,9 @@ class RxWorker(QObject):
         # every progressive image is full-sized with black rows for
         # the un-decoded tail).
         if self._last_progress_image is not None and self._last_progress_lines > 0:
-            # Its recording too, as for a complete image (the slot pairs
-            # it with the image_complete that follows): ended images are
-            # where false starts show up. No copy: it can run to ~170 MB
-            # (PD-290 at the buffer cap), and ``reset()`` below only drops
-            # the decoder's reference, so nothing writes to it afterwards.
+            # Pair the recording with the next image_complete to help diagnose
+            # false starts. Avoid copying up to ~170 MB (PD-290 at the buffer
+            # cap). ``reset()`` releases the reference without changing the array.
             raw = self._decoder.partial_buffer()
             if isinstance(raw, np.ndarray) and raw.size > 0:
                 self.rx_audio_ready.emit(
@@ -2563,11 +2557,8 @@ class RxWorker(QObject):
                 )
             final_image = event.image
             if self._final_slant_correction:
-                # Opt-in: re-decode the whole retained buffer with
-                # ``decode_wav``, which refines the line grid against a
-                # fit over every line of the image (``sync_tracker``)
-                # instead of the per-line commitments the live path had
-                # to make as audio arrived.
+                # For final slant correction, ``decode_wav`` uses the entire
+                # recording to refine the live line positions (``sync_tracker``).
                 if self._cancel_event.is_set():
                     # Stop / RX-reset was requested while the worker was
                     # mid-dispatch.  ``decode_wav`` doesn't honour the

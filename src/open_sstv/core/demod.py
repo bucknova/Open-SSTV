@@ -5,15 +5,15 @@ SSTV is FM-modulated audio: sync at 1200 Hz, color tones spanning 1500 Hz
 (black) to 2300 Hz (white). This module owns the conversion from raw audio
 samples to an instantaneous-frequency track and from frequencies to luma.
 
-The decoders' pixel path is::
+Pixel demodulation in both decoders::
 
     samples (float32, mono)
         ──> baseband_frequency       # narrow demod, one Hz value per sample
         ──> sample_pixels            # one 0..255 byte per pixel
 
-``instantaneous_frequency`` (Hilbert transform of bandpassed audio) is the
-wideband track the VIS detector reads. Line sync is found on the
-bandpassed audio (``core/sync_tracker.py``), not on either track.
+VIS detection uses the wideband frequency track from
+``instantaneous_frequency`` (Hilbert transform of bandpassed audio).
+Line sync detection uses the bandpassed audio directly (``core/sync_tracker.py``).
 
 Deciding *where* each scan starts is the per-mode decoder's job
 (``core/decoder.py`` / ``core/incremental_decoder.py``); this module hands
@@ -26,18 +26,17 @@ SSTV_BLACK_HZ, SSTV_WHITE_HZ:
     Color-tone endpoints. The 1500 / 2300 Hz convention is the same across
     every Martin / Scottie / Robot / PD mode we ship in v1.
 SSTV_SYNC_HZ:
-    1200 Hz horizontal sync tone. The sync matched filter
-    (``core/sync_tracker.py``) uses this constant rather than re-defining it.
+    1200 Hz horizontal sync tone used by the matched filter in ``core/sync_tracker.py``.
 
 Public API
 ----------
 baseband_frequency(x, fs, *, bandwidth_hz, offset_hz) -> np.ndarray[float64]
-    Pixel demodulator: mix down from 1900 Hz, zero-phase lowpass to
-    ±bandwidth_hz, phase step between samples. Removes the AFC offset.
+    Estimate pixel frequencies from successive phase differences after mixing
+    down from 1900 Hz with AFC correction and zero-phase filtering to ±bandwidth_hz.
 
 demod_bandwidth_for_snr(snr_db, spec=None) -> float
-    The lowpass cutoff that suits a given SNR (2500 Hz bandwidth) and,
-    with ``spec``, the mode's pixel time.
+    Select the lowpass cutoff from the SNR in a 2500 Hz bandwidth and,
+    when ``spec`` is available, the mode's pixel time.
 
 analytic_signal(x) -> np.ndarray[complex]
     Hilbert transform of a real-valued buffer.
@@ -75,37 +74,35 @@ SSTV_WHITE_HZ: float = 2300.0
 #: full set of magic frequencies lives in one module.
 SSTV_SYNC_HZ: float = 1200.0
 
-#: Centre of the image band, midway between black and white. The narrow
-#: demodulator (``baseband_frequency``) mixes the signal down from here.
+#: Mixing frequency for ``baseband_frequency``, midway between black and white.
 SSTV_CENTER_HZ: float = (SSTV_BLACK_HZ + SSTV_WHITE_HZ) / 2.0
 
-#: Narrow-demodulator lowpass cutoff (Hz either side of ``SSTV_CENTER_HZ``)
-#: as a function of SNR (dB in 2500 Hz). A narrow filter keeps noise out
-#: of the frequency estimate but smears sharp horizontal edges; the best
-#: trade-off moves with SNR and barely with mode. Measured on Martin M1,
-#: Scottie S1, PD 120 and Robot 36 by decoding with the exact line grid
-#: and scoring against the source image (``scripts/weak_signal_bench.py``
-#: has the noise model). Below 8 dB the curve is flat at the floor; the
-#: ceiling keeps mains hum and other low-frequency audio out.
+#: Lowpass cutoff in Hz on either side of ``SSTV_CENTER_HZ``, by SNR
+#: (dB in 2500 Hz). Narrower filters reduce noise in the frequency estimate
+#: but blur sharp horizontal edges. The optimum depends mainly on SNR
+#: and varies little by mode. Measurements cover Martin M1,
+#: Scottie S1, PD 120, and Robot 36 decoded on the exact line grid and
+#: scored against the source image (noise model in ``scripts/weak_signal_bench.py``).
+#: The cutoff stays at its minimum below 8 dB. The upper limit excludes
+#: mains hum and other low-frequency audio.
 _DEMOD_BW_SNR_DB: tuple[float, ...] = (8.0, 14.0, 17.0, 20.0, 25.0, 30.0, 35.0)
 _DEMOD_BW_HZ: tuple[float, ...] = (500.0, 650.0, 800.0, 950.0, 1100.0, 1250.0, 1400.0)
 
-#: With a mode known, the cutoff never drops below the one as sharp as
-#: the bandpass + Hilbert demodulator (``instantaneous_frequency``), so
-#: text stays as legible: sharp and grainy beats smooth and soft for
-#: reading callsigns, though the lowest noise is narrower (an on-air
-#: Martin M2 at 11 dB: 11.8 dB picture-to-noise at 580 Hz, 10.1 dB at
-#: this floor). The floor is the cutoff that blurs a clean test card as
-#: much as that demodulator, by luma pixel time (``_SHARP_PIXEL_MS``,
-#: interpolated, clamped): 728–776 Hz for Martin, Scottie S1–S4,
-#: Robot 36, PD, Pasokon and Wraase SC2-120, ~700 Hz for Wraase
-#: SC2-180, 530 Hz for Scottie DX.
+#: For a known mode, the cutoff floor preserves callsign legibility by
+#: matching the blur of the bandpass and Hilbert demodulator
+#: (``instantaneous_frequency``) on a clean test card. A narrower filter
+#: reduces noise. On an 11 dB Martin M2 transmission, the picture-to-noise
+#: ratio was 11.8 dB at 580 Hz and 10.1 dB at the floor.
 #:
-#: On very weak signals no text is readable either way, but the narrow
-#: filter still shows the picture where the floor gives confetti
-#: (Robot 36 at 0 dB: mean luma error 29 against 44). So the floor ramps
-#: in with SNR: none up to ``_SHARP_FROM_DB``, all of it from
-#: ``_SHARP_FULL_DB``.
+#: Interpolate by luma pixel time (``_SHARP_PIXEL_MS``) and clamp at the
+#: endpoints. The floor is 728–776 Hz for Martin, Scottie S1–S4, Robot 36,
+#: PD, Pasokon, and Wraase SC2-120, ~700 Hz for Wraase SC2-180, and
+#: 530 Hz for Scottie DX.
+#:
+#: On very weak signals, text is unreadable at either cutoff. The narrower
+#: filter preserves more image detail (Robot 36 at 0 dB, mean luma error
+#: 29 versus 44). The floor has no effect up to ``_SHARP_FROM_DB`` and
+#: increases with SNR until it applies in full at ``_SHARP_FULL_DB``.
 _SHARP_PIXEL_MS: tuple[float, ...] = (0.19, 0.28, 0.45, 0.73, 1.08)
 _SHARP_FLOOR_HZ: tuple[float, ...] = (776.0, 765.0, 740.0, 700.0, 530.0)
 _SHARP_FROM_DB: float = 3.0
@@ -113,7 +110,7 @@ _SHARP_FULL_DB: float = 8.0
 
 
 def _luma_pixel_ms(spec: ModeSpec) -> float:
-    """Duration of one luma (or, for RGB, one colour) pixel in ``spec``."""
+    """Return the luma pixel duration in ms for ``spec``, or one colour pixel for RGB."""
     n = len(spec.color_layout)
     if n == 3:  # Martin, Scottie, Wraase, Pasokon: three colour scans
         return (spec.line_time_ms - spec.sync_pulse_ms) / (3 * spec.width)
@@ -187,15 +184,14 @@ def instantaneous_frequency(x: NDArray, fs: float) -> NDArray[np.float64]:
 
 
 def demod_bandwidth_for_snr(snr_db: float | None, spec: ModeSpec | None = None) -> float:
-    """Lowpass cutoff for ``baseband_frequency`` at ``snr_db``.
+    """Return the lowpass cutoff for ``baseband_frequency`` at ``snr_db``.
 
-    ``snr_db`` is in a 2500 Hz reference bandwidth, as
-    ``vis.VisResult.snr_db`` reports it; ``None`` or NaN (not measured)
-    stands for ``DEMOD_BW_DEFAULT_HZ``. With ``spec`` the cutoff is at
-    least the Hilbert demodulator's sharpness for the mode's pixel time
-    (``_SHARP_FLOOR_HZ``), so text stays legible, except on very weak
-    signals where that floor ramps out (``_SHARP_FROM_DB`` to
-    ``_SHARP_FULL_DB``).
+    Express ``snr_db`` in a 2500 Hz reference bandwidth, as in ``vis.VisResult.snr_db``.
+    For ``None`` or NaN, the base cutoff is ``DEMOD_BW_DEFAULT_HZ``.
+    With ``spec``, the minimum cutoff (``_SHARP_FLOOR_HZ``) depends on
+    pixel time and preserves the Hilbert demodulator's text sharpness.
+    The minimum rises from ``_SHARP_FROM_DB`` to ``_SHARP_FULL_DB``
+    to limit noise on weak signals.
     """
     snr = float(snr_db) if snr_db is not None and np.isfinite(snr_db) else None
     if snr is None:
@@ -217,26 +213,24 @@ def baseband_frequency(
     bandwidth_hz: float = DEMOD_BW_DEFAULT_HZ,
     offset_hz: float = 0.0,
 ) -> NDArray[np.float64]:
-    """Per-sample frequency track from a narrow complex-baseband demod.
+    """Estimate the pixel frequency in Hz at each sample of raw audio ``x``.
 
-    The pixel stage's demodulator. ``x`` is raw (not bandpassed) audio.
-    It is mixed down by ``SSTV_CENTER_HZ + offset_hz``, lowpassed to
-    ``±bandwidth_hz`` (Butterworth, forward and backward so the track is
-    not delayed) and turned into frequency from the phase step between
-    neighbouring samples. Only the tones the pixels use get through, so
-    on weak signals far less noise reaches the estimate than with the
-    1000–2500 Hz bandpass and Hilbert transform
-    (``instantaneous_frequency``); with a wide cutoff on strong signals
-    it also follows sharp edges more closely than that bandpass allows.
-    Pick the cutoff with ``demod_bandwidth_for_snr``.
+    Mixing at ``SSTV_CENTER_HZ + offset_hz`` removes the AFC tuning error
+    ``offset_hz`` and restores nominal tone frequencies. A forward and
+    backward Butterworth lowpass limits the band to ``±bandwidth_hz``
+    without delaying the phase differences between adjacent samples.
 
-    The tuning error ``offset_hz`` (AFC) is removed, so tones come out
-    on their nominal frequencies. The 1200 Hz sync tone is 700 Hz from
-    the centre, at or past the cutoff on weaker signals, so sync is found
-    on the bandpassed audio instead (``sync_tracker.sync_score``).
+    Use ``demod_bandwidth_for_snr`` to select the cutoff. Compared with
+    the 1000–2500 Hz bandpass and Hilbert transform (``instantaneous_frequency``),
+    a narrow cutoff reduces noise on weak signals and a wide cutoff preserves
+    sharper edges on strong signals.
 
-    Output length matches input length, with the same sample alignment
-    as ``instantaneous_frequency``.
+    The 1200 Hz sync tone lies 700 Hz from the centre, at or beyond the
+    cutoff on weaker signals. Use bandpassed audio for sync detection
+    (``sync_tracker.sync_score``).
+
+    The output matches the length of ``x`` and the sample alignment of
+    ``instantaneous_frequency``.
     """
     if fs <= 0:
         raise ValueError(f"Sample rate must be positive (got {fs})")

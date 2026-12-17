@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Weak-signal receive benchmark: decode quality vs. SNR, stage by stage.
+"""Measure VIS detection, line timing, and image quality at different SNRs.
 
-SNR is quoted in a **2500 Hz reference bandwidth** (the WSJT / HF
-convention: what an SSB receiver passes), not across the whole audio band.
-At 48 kHz that is ~10.8 dB harsher than a full-band SNR figure.
+SNR uses the WSJT / HF reference bandwidth of 2500 Hz for an SSB receiver.
+At 48 kHz, the same nominal SNR adds ~9.8 dB more noise than a full-band
+measurement.
 
-For every (mode, SNR, seed) it reports, separately:
+Each mode, SNR, and seed produces four measurements:
 
-* ``vis``    — VIS detected with the right code (1/0)
-* ``tim``    — median |line start error| in samples vs. the encoder's exact
-               sync positions (only when VIS was found)
-* ``psnr``   — PSNR (dB) of the full noisy decode vs. the source image;
-               a failed decode counts as 0 dB in the mean
-* ``oracle`` — PSNR of the pixel stage alone: the decoder's demodulator
-               (filter width from the measured SNR) with the exact line
-               grid. Separates "lost sync" from "noisy pixels".
+* ``vis`` records whether the VIS code matches the mode (1/0).
+* ``tim`` is the median absolute line-start error in samples relative to
+  the encoder's sync positions. It requires a correct VIS and a full grid.
+* ``psnr`` measures the decoded image against the source in dB. Failed
+  decodes contribute 0 dB to the mean.
+* ``oracle`` measures pixel PSNR with exact line timing and filter width
+  based on measured SNR. Compare it with ``psnr`` to isolate timing errors.
 
-Scored against the source image, so a clean signal tops out at what the
-mode's resolution and colour encoding allow, not at 99 dB.
+Mode resolution and colour encoding limit PSNR even on clean audio.
+An exact match scores 99 dB.
 
-``--offset`` mistunes the signal by that many Hz (SSB tuning error).
+Use ``--offset`` to simulate an SSB tuning error in Hz.
 
 Usage::
 
@@ -53,8 +52,8 @@ from open_sstv.core.sync import first_sync_offset_samples  # noqa: E402
 from open_sstv.core.vis import detect_vis_afc  # noqa: E402
 
 FS = 48_000
-#: VIS header length as PySSTV emits it: 300 + 10 + 300 ms leader/break,
-#: then start + 7 data + parity + stop bits of 30 ms.
+#: PySSTV sends a 300 + 10 + 300 ms leader/break sequence followed by
+#: 30 ms bits (start, 7 data, parity, and stop).
 VIS_S = 0.910
 REF_BW_HZ = 2500.0
 LEAD_S = 1.0
@@ -70,8 +69,8 @@ def _clean(mode: Mode):
     if mode.value in _clean_cache:
         return _clean_cache[mode.value]
     spec = MODE_TABLE[mode]
-    # PD's ``spec.height`` counts syncs (two rows each), so size the
-    # source by ``display_height``; it is also the reference image.
+    # Use ``display_height`` for the source and reference image because
+    # PD ``spec.height`` counts syncs, each covering two rows.
     img = Image.open(TEST_IMAGE).convert("RGB").resize((spec.width, spec.display_height))
     pcm = encode(img, mode, sample_rate=FS).astype(np.float64) / 32768.0
     lead = np.zeros(int(LEAD_S * FS))
@@ -90,13 +89,13 @@ def _clean(mode: Mode):
 
 def add_noise(sig: np.ndarray, sig_pow: float, snr_db: float, seed: int):
     rng = np.random.default_rng(seed)
-    # Noise power in REF_BW equals sig_pow / snr → full-band variance:
+    # Scale sig_pow / snr from the reference bandwidth to the full Nyquist band.
     var = sig_pow / 10 ** (snr_db / 10) * (FS / 2) / REF_BW_HZ
     return sig + rng.normal(0.0, np.sqrt(var), sig.size)
 
 
 def mistune(sig: np.ndarray, offset_hz: float) -> np.ndarray:
-    """Shift every tone by ``offset_hz`` (single-sideband frequency shift)."""
+    """Simulate an SSB tuning error by shifting all tones by ``offset_hz``."""
     if not offset_hz:
         return sig
     n = np.arange(sig.size)
@@ -126,7 +125,7 @@ def run_one(args: tuple[str, float, int, float]) -> dict:
         noisy, FS, bandwidth_hz=demod_bandwidth_for_snr(snr, spec), offset_hz=afc
     )
 
-    # Pixel stage with oracle timing (and the measured AFC offset).
+    # Use exact timing but retain the measured AFC offset.
     oracle = np.asarray(dec._PIXEL_DECODERS[mode](inst, FS, spec, grid_true))
     res["oracle"] = psnr(oracle, ref)
 

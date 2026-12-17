@@ -22,11 +22,10 @@ bandpass_sos(low_hz, high_hz, fs, order=4) -> np.ndarray
     coefficients are numerically fragile at the narrow bandwidths we use.
 
 sstv_bandpass(x, fs, offset_hz=0.0) -> np.ndarray
-    Zero-phase 1000–2500 Hz bandpass that feeds VIS detection, sync
-    scoring and sync-start detection in both the batch and the
-    incremental decoder (one implementation, so the two can't drift
-    apart); ``offset_hz`` shifts it with AFC. The pixel demodulator
-    (``demod.baseband_frequency``) reads raw audio instead.
+    Both batch and incremental decoders use this zero-phase 1000–2500 Hz
+    bandpass for VIS detection, sync scoring, and sync-start detection.
+    ``offset_hz`` shifts the passband for AFC. Pixel demodulation
+    (``demod.baseband_frequency``) uses raw audio.
 """
 from __future__ import annotations
 
@@ -161,9 +160,9 @@ SSTV_BANDPASS_MIN_SAMPLES: int = 256
 def sstv_bandpass(x: NDArray, fs: int, offset_hz: float = 0.0) -> NDArray:
     """Zero-phase bandpass to the SSTV signalling band.
 
-    ``offset_hz`` shifts both edges by the AFC tuning error, so a mistuned
-    signal sits in the same place in the passband as an on-frequency one
-    (otherwise +150 Hz puts 2300 Hz white on the upper skirt).
+    ``offset_hz`` shifts both edges by the AFC tuning error to keep tones
+    at their nominal positions within the passband. With fixed edges,
+    a +150 Hz offset puts 2300 Hz white on the upper skirt.
 
     Returns the input unchanged if ``fs`` is too low to support the
     chosen band edges (guard against pathological test inputs), or if
