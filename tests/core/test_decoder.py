@@ -21,6 +21,7 @@ from open_sstv.core.decoder import (
     DecodedImage,
     Decoder,
     ImageComplete,
+    ImageInterrupted,
     ImageProgress,
     ImageStarted,
     decode_wav,
@@ -936,8 +937,9 @@ def test_vis_takes_over_from_sync_start() -> None:
     """A sync start must not deafen the decoder to a real VIS. Tuning in
     mid-way through a Scottie DX image starts it from line sync; when
     that signal stops and a Robot 36 image with a VIS follows, the
-    Robot 36 image starts and completes, and the Scottie DX image is
-    dropped rather than run for its remaining four minutes."""
+    Robot 36 image starts and completes. The Scottie DX image is not
+    run for its remaining four minutes: ``ImageInterrupted`` ends it,
+    with its recording, so the caller can keep what was decoded."""
     fs = 48_000
     dx = _to_float(encode(_colour_blocks(320, 256), Mode.SCOTTIE_DX, sample_rate=fs))
     r36_src = _colour_blocks(320, 240)
@@ -951,6 +953,15 @@ def test_vis_takes_over_from_sync_start() -> None:
     completed = [e for e in events if isinstance(e, ImageComplete)]
     assert [e.mode for e in completed] == [Mode.ROBOT_36]
     assert _mean_abs_luma_error(completed[0].image, r36_src) < 25.0
+    kinds = [type(e) for e in events if not isinstance(e, ImageProgress)]
+    assert kinds == [ImageStarted, ImageInterrupted, ImageStarted, ImageComplete]
+    cut = next(e for e in events if isinstance(e, ImageInterrupted))
+    assert cut.mode == Mode.SCOTTIE_DX
+    # The recording holds the sync start's look-back and the DX lines.
+    assert cut.audio is not None and cut.audio.size > 12 * fs
+    dx_lines = [e.lines_decoded for e in events
+                if isinstance(e, ImageProgress) and e.mode == Mode.SCOTTIE_DX]
+    assert max(dx_lines) >= 8
 
 
 def test_vis_watch_window_stays_bounded() -> None:

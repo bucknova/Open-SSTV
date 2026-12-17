@@ -18,6 +18,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Join an image in progress.** Turn on Weak-signal mode to receive the
   rest of an image if you tune in late or a fade hides the VIS header.
   After about 10 s, the first lines you received appear at the top.
+  If the next image's VIS header arrives before the joined image ends,
+  the joined image is saved before the new one starts.
   Sync start identified the right mode in all 488 synthetic tests across
   22 modes, from 20 to −3 dB SNR in a 2500 Hz bandwidth, both on frequency
   and 90 Hz off. Ten minutes of white noise produced no false starts.

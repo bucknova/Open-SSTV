@@ -17,6 +17,7 @@ from PIL import Image
 from open_sstv.core.decoder import (
     DecodeError,
     ImageComplete,
+    ImageInterrupted,
     ImageProgress,
     ImageStarted,
 )
@@ -650,6 +651,57 @@ class TestRxWatchdog:
         arr, mode, vis, sr = audio[0]
         assert arr is recorded
         assert (mode, vis, sr) == (Mode.SCOTTIE_S2, 56, 48_000)
+
+    @pytest.mark.parametrize(("lines", "kept"), [(60, True), (3, False)])
+    def test_vis_takeover_keeps_the_sync_start_image(self, qapp, lines, kept) -> None:
+        """When a VIS header interrupts a sync-start image, the partial
+        image and its recording go to the gallery, as on a watchdog trip,
+        before the new image starts. A few lines is a false start and is
+        dropped."""
+        worker = RxWorker(sample_rate=48_000, flush_samples=1)
+        prog_image = Image.new("RGB", (320, 256), (10, 20, 30))
+        recorded = np.arange(4800, dtype=np.float64)
+        worker._decoder = MagicMock()
+        worker._decoder.feed.side_effect = [
+            [
+                ImageStarted(mode=Mode.SCOTTIE_DX, vis_code=76),
+                ImageProgress(
+                    image=prog_image,
+                    mode=Mode.SCOTTIE_DX,
+                    vis_code=76,
+                    lines_decoded=lines,
+                    lines_total=256,
+                ),
+            ],
+            [
+                ImageInterrupted(mode=Mode.SCOTTIE_DX, vis_code=76, audio=recorded),
+                ImageStarted(mode=Mode.MARTIN_M2, vis_code=40),
+            ],
+        ]
+        order: list[str] = []
+        audio: list[tuple] = []
+        images: list[tuple] = []
+        worker.rx_audio_ready.connect(
+            lambda a, m, v, sr: (order.append("audio"), audio.append((a, m, v)))
+        )
+        worker.image_complete.connect(
+            lambda img, m, v: (order.append("image"), images.append((img, m, v)))
+        )
+        worker.image_started.connect(lambda m, v: order.append(f"start {m.value}"))
+
+        worker.feed_chunk(np.zeros(10, dtype=np.float32))
+        worker.feed_chunk(np.zeros(10, dtype=np.float32))
+
+        if kept:
+            assert order == ["start scottie_dx", "audio", "image", "start martin_m2"]
+            assert audio[0][0] is recorded
+            assert audio[0][1:] == (Mode.SCOTTIE_DX, 76)
+            assert images[0] == (prog_image, Mode.SCOTTIE_DX, 76)
+        else:
+            assert order == ["start scottie_dx", "start martin_m2"]
+        assert worker._decoding
+        assert worker._decoding_mode == Mode.MARTIN_M2
+        assert worker._last_progress_image is None
 
     def test_watchdog_trips_on_total_elapsed(self, qapp) -> None:
         """Catches the case where lines trickle in but the total

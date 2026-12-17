@@ -167,7 +167,9 @@ The live decoder retains 12 s of idle audio, enough for nine Scottie DX
 lines. It checks every 2 s and needs 9.5 s of audio to identify a mode.
 Each search takes about 80 ms. The first detected line starts where a
 VIS header would end. Rows fill from the top until the RX watchdog ends a
-partial image or a known VIS starts a new one.
+partial image or a known VIS starts a new one. Either way the partial
+image goes to the gallery (with its recording, when audio saving is on),
+unless a VIS cuts it off within 8 lines: that is taken as a false start.
 
 If no known header is present, ``decode_wav`` always searches 12 s
 windows. It returns ``None`` if fewer lines remain than the mode requires.

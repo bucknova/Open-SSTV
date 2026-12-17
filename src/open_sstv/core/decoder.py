@@ -787,6 +787,21 @@ class ImageComplete:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageInterrupted:
+    """Emitted when a VIS header ends a sync-start image early.
+
+    Comes just before the new image's ``ImageStarted``. ``audio`` is the
+    interrupted image's recording (``None`` if there was none), so the
+    caller can keep the partial image, as the RX watchdog does. The
+    image itself is the last ``ImageProgress`` the caller received.
+    """
+
+    mode: Mode
+    vis_code: int
+    audio: NDArray[np.float64] | None
+
+
+@dataclass(frozen=True, slots=True)
 class DecodeError:
     """Emitted when the buffered audio contains a recognizable header
     but the per-mode decode failed (truncated buffer, unsupported mode)."""
@@ -794,7 +809,9 @@ class DecodeError:
     message: str
 
 
-DecoderEvent = ImageStarted | ImageProgress | ImageComplete | DecodeError
+DecoderEvent = (
+    ImageStarted | ImageProgress | ImageComplete | ImageInterrupted | DecodeError
+)
 
 
 class _DecoderState(Enum):
@@ -840,8 +857,8 @@ class Decoder:
     ``_SYNC_WINDOW_S`` of idle audio every ``_SYNC_CHECK_INTERVAL_S``.
     Decoding starts at the first detected line. The RX watchdog ends
     the image if too few lines arrive. If ``_watch_for_vis`` detects a
-    known VIS, the next ``ImageStarted`` can follow the first without
-    an intervening ``ImageComplete``.
+    known VIS, ``ImageInterrupted`` ends the sync-start image and the new
+    image's ``ImageStarted`` follows it, with no ``ImageComplete``.
     """
 
     def __init__(
@@ -1069,8 +1086,8 @@ class Decoder:
 
         Every ``_VIS_WATCH_INTERVAL_S``, search the last ``_IDLE_WINDOW_S``
         of audio as in IDLE. Return ``None`` to continue the current image,
-        or return events for the new image from that window. Discard the
-        previous image without completing or saving it.
+        or return events for the new image from that window, led by
+        ``ImageInterrupted`` for the previous image.
         """
         self._vis_watch.append(arr)
         self._vis_watch_n += arr.size
@@ -1098,9 +1115,14 @@ class Decoder:
             mode.value,
             self._mode.value if self._mode is not None else "image",
         )
+        interrupted = ImageInterrupted(
+            mode=self._mode,  # type: ignore[arg-type]  # set while decoding
+            vis_code=self._vis_code,
+            audio=self.partial_buffer(),
+        )
         self.reset()
         self._set_buffer(window)
-        return self._begin_image(
+        started = self._begin_image(
             window,
             mode,
             vis_result.code,
@@ -1108,6 +1130,7 @@ class Decoder:
             vis_result.offset_hz,
             demod_bandwidth_for_snr(vis_result.snr_db, MODE_TABLE[mode]),
         )
+        return [interrupted, *started]
 
     def _push_sync_history(self, arr: NDArray) -> None:
         """Keep the last ``_SYNC_WINDOW_S`` of idle audio for sync detection."""
@@ -1449,6 +1472,7 @@ __all__ = [
     "Decoder",
     "DecoderEvent",
     "ImageComplete",
+    "ImageInterrupted",
     "ImageProgress",
     "ImageStarted",
     "decode_wav",

@@ -99,6 +99,7 @@ from open_sstv.core.decoder import (
     DecodeError,
     Decoder,
     ImageComplete,
+    ImageInterrupted,
     ImageProgress,
     ImageStarted,
     decode_wav,
@@ -248,6 +249,11 @@ _RX_WATCHDOG_TICK_MS: int = 2000
 #: the next idle-state flush.  10 s is a comfortable reading
 #: window without stalling real user feedback indefinitely.
 _RX_POST_WATCHDOG_COOLDOWN_S: float = 10.0
+
+#: A sync-start image that a VIS header interrupts is kept (sent to the
+#: gallery with its recording) once it has this many lines; fewer is
+#: treated as a false start and dropped.
+_TAKEOVER_KEEP_MIN_LINES: int = 8
 
 #: Sentinel carried on ``status_update`` for the periodic "still listening"
 #: heartbeat (fired ~1/s while capturing but not yet decoding).  It is a
@@ -2402,23 +2408,7 @@ class RxWorker(QObject):
         # truncated to the mode's native resolution (already is —
         # every progressive image is full-sized with black rows for
         # the un-decoded tail).
-        if self._last_progress_image is not None and self._last_progress_lines > 0:
-            # Pair the recording with the next image_complete to help diagnose
-            # false starts. Avoid copying up to ~170 MB (PD-290 at the buffer
-            # cap). ``reset()`` releases the reference without changing the array.
-            raw = self._decoder.partial_buffer()
-            if isinstance(raw, np.ndarray) and raw.size > 0:
-                self.rx_audio_ready.emit(
-                    raw,
-                    self._decoding_mode,
-                    self._decoding_vis,
-                    self._sample_rate,
-                )
-            self.image_complete.emit(
-                self._last_progress_image,
-                self._decoding_mode,
-                self._decoding_vis,
-            )
+        if self._keep_partial_image(self._decoder.partial_buffer()):
             self.status_update.emit(
                 f"Decode timed out ({reason}) — kept partial "
                 f"{self._last_progress_lines}/{self._decoding_lines_total} lines."
@@ -2440,6 +2430,31 @@ class RxWorker(QObject):
         # status update — otherwise the timeout message is
         # overwritten before the user can read it.
         self._watchdog_trip_time = now
+
+    def _keep_partial_image(self, raw: object) -> bool:
+        """Send the last progress image to the gallery as a cut-short image.
+
+        Emits ``rx_audio_ready`` with ``raw`` (when it is a non-empty
+        recording) and then ``image_complete``, so the main window pairs
+        the two. Returns ``False``, emitting nothing, if no line was
+        decoded. ``raw`` is not copied: it can be up to ~170 MB (PD-290 at
+        the buffer cap), and the decoder replaces its buffer rather than
+        changing it.
+        """
+        if (
+            self._last_progress_image is None
+            or self._last_progress_lines <= 0
+            or self._decoding_mode is None
+        ):
+            return False
+        if isinstance(raw, np.ndarray) and raw.size > 0:
+            self.rx_audio_ready.emit(
+                raw, self._decoding_mode, self._decoding_vis, self._sample_rate
+            )
+        self.image_complete.emit(
+            self._last_progress_image, self._decoding_mode, self._decoding_vis
+        )
+        return True
 
     def _reset_watchdog_state(self) -> None:
         """Clear the per-transmission watchdog tracking fields.
@@ -2592,6 +2607,12 @@ class RxWorker(QObject):
             # v0.1.36: clean completion — clear watchdog state so the
             # next VIS starts with a fresh deadline.
             self._reset_watchdog_state()
+        elif isinstance(event, ImageInterrupted):
+            # A VIS header ended a sync-start image. Keep it like a watchdog
+            # trip would, unless it is only a few lines (a false start); the
+            # new image's ImageStarted follows and resets the state.
+            if self._last_progress_lines >= _TAKEOVER_KEEP_MIN_LINES:
+                self._keep_partial_image(event.audio)
         elif isinstance(event, DecodeError):
             self.error.emit(event.message)
 
