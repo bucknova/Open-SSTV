@@ -180,6 +180,14 @@ _STALL_TIMEOUT_S = 2.0
 _GAIN_SCRATCH_FRAMES = 8192
 
 
+class AudioRoutingError(RuntimeError):
+    """The TX stream could not be moved onto the chosen PipeWire sink.
+
+    Raised before any sample of the transmission has been played: until the
+    move is confirmed ``play_blocking`` only outputs silence.
+    """
+
+
 class PlaybackStalledError(RuntimeError):
     """The output device stopped consuming audio mid-playback (T-M6)."""
 
@@ -303,7 +311,7 @@ def play_blocking(
         unaffected. Forces the chunked/callback path (see below) even if
         no other keyword triggers it, since routing needs the open stream
         object to exist. A routing failure (pactl missing, timeout, etc.)
-        is logged and playback simply continues on the system default —
+        raises ``AudioRoutingError`` before any audio has been played —
         it never aborts the transmission.
 
     Raises
@@ -359,6 +367,12 @@ def play_blocking(
         #: guarantees is never invoked concurrently with itself.
         position = 0
         finished = threading.Event()
+        #: Set once the stream plays on the sink the operator chose. Until
+        #: then the callback outputs silence, so the start of the VIS header
+        #: can't go to the system default output.
+        routed = threading.Event()
+        if route_to_pipewire_sink is None:
+            routed.set()
         #: Handoff from the real-time audio callback to the polling loop
         #: below — see the module docstring and ``_CALLBACK_QUEUE_SIZE``.
         cb_queue: queue.Queue[tuple[int, int, float]] = queue.Queue(
@@ -394,6 +408,9 @@ def play_blocking(
             if stop_event is not None and stop_event.is_set():
                 outdata.fill(0)
                 raise sd.CallbackStop
+            if not routed.is_set():
+                outdata.fill(0)
+                return
             start = position
             end = min(start + frames, total)
             n = end - start
@@ -465,11 +482,22 @@ def play_blocking(
             _log.debug(
                 "TX playback opened: %s, %d samples @ %d Hz", desc, total, sample_rate
             )
-            if route_to_pipewire_sink is not None and before_sink_input_ids is not None:
-                # Best-effort: log-and-continue-on-default is the deliberate
-                # failure mode, never raise or abort the transmission.
-                route_active_stream_to_sink(route_to_pipewire_sink, before_sink_input_ids)
             try:
+                if route_to_pipewire_sink is not None and before_sink_input_ids is not None:
+                    # A failed move used to be ignored, which kept the rig
+                    # keyed while the picture played from the speakers.
+                    # Same policy as a missing output device: don't transmit.
+                    if not route_active_stream_to_sink(
+                        route_to_pipewire_sink, before_sink_input_ids
+                    ):
+                        stream.abort()
+                        raise AudioRoutingError(
+                            "could not send the audio to "
+                            f"{route_to_pipewire_sink.description!r}. No picture was "
+                            "transmitted. Check the output in Settings → Audio, "
+                            "then try again."
+                        )
+                    routed.set()
                 _last_check = time.monotonic()
                 # T-M6 stall clock starts *after* the (possibly slow)
                 # pactl routing above, so routing time can't count.
@@ -608,4 +636,4 @@ def stop() -> None:
             _log.warning("output_stream.stop: abort failed: %s (%s)", exc, desc)
 
 
-__all__ = ["PlaybackStalledError", "is_tx_active", "play_blocking", "run_if_tx_idle", "stop"]
+__all__ = ["AudioRoutingError", "PlaybackStalledError", "is_tx_active", "play_blocking", "run_if_tx_idle", "stop"]

@@ -45,6 +45,11 @@ _save_lock = threading.Lock()
 _last_corrupt_backup: Path | None = None
 
 
+#: Config file the last ``load_config`` found but could not read.  While set,
+#: ``save_config`` moves that file aside instead of overwriting it.
+_unreadable_config: Path | None = None
+
+
 def config_path() -> Path:
     """Absolute path to the TOML config file (may not exist yet)."""
     return Path(platformdirs.user_config_dir(_APP_NAME)) / _CONFIG_FILENAME
@@ -150,8 +155,9 @@ def load_config(path: Path | None = None) -> AppConfig:
     # Each call starts clean: the corrupt-backup marker reflects only
     # *this* load's outcome, never a stale result from a prior call
     # (the GUI reads it once at startup right after constructing).
-    global _last_corrupt_backup
+    global _last_corrupt_backup, _unreadable_config
     _last_corrupt_backup = None
+    _unreadable_config = None
     _cleanup_stale_tmp(path)
     if not path.is_file():
         return AppConfig()
@@ -177,6 +183,11 @@ def load_config(path: Path | None = None) -> AppConfig:
         known = {f.name for f in fields(AppConfig)}
         filtered = {k: v for k, v in raw.items() if k in known}
         return AppConfig(**filtered)
+    except OSError:
+        # The settings are still in there: remember the file, so a save made
+        # from the defaults the caller falls back to can't replace it.
+        _unreadable_config = path
+        raise
     except (
         tomllib.TOMLDecodeError, UnicodeDecodeError, TypeError, ValueError,
         AttributeError,
@@ -226,6 +237,32 @@ def last_corrupt_backup() -> Path | None:
     return _last_corrupt_backup
 
 
+def unreadable_config() -> Path | None:
+    """The config file the last ``load_config`` couldn't open, if any."""
+    return _unreadable_config
+
+
+def _set_aside_unreadable(path: Path) -> None:
+    """Rename the unreadable config at *path* so a save can't replace it.
+
+    Never overwrites an earlier ``.unreadable`` file: that one may hold the
+    real settings and this one only defaults.  Raises ``OSError`` if the
+    rename fails, which aborts the save.
+    """
+    global _unreadable_config
+    if path != _unreadable_config:
+        return
+    if path.exists():
+        backup = path.with_suffix(path.suffix + ".unreadable")
+        n = 2
+        while backup.exists():
+            backup = path.with_suffix(f"{path.suffix}.unreadable-{n}")
+            n += 1
+        path.rename(backup)
+        _log.warning("Kept the config that could not be read as %s", backup)
+    _unreadable_config = None
+
+
 def save_config(cfg: AppConfig, path: Path | None = None) -> None:
     """Write *cfg* to *path* (default: ``config_path()``).
 
@@ -246,6 +283,7 @@ def save_config(cfg: AppConfig, path: Path | None = None) -> None:
     with _save_lock:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
+            _set_aside_unreadable(path)
             # L5: ``None`` values are stripped from the dict before
             # writing because tomli-w doesn't have a representation for
             # them (TOML has no null).  Currently a no-op because no
@@ -270,4 +308,4 @@ def save_config(cfg: AppConfig, path: Path | None = None) -> None:
             raise
 
 
-__all__ = ["config_path", "load_config", "save_config"]
+__all__ = ["config_path", "load_config", "save_config", "unreadable_config"]

@@ -219,3 +219,19 @@ class TestTxTargetStatus:
             "TX target status label must refresh on mode change — "
             "this is the v0.1.37 user-reported bug regression guard."
         )
+
+
+def test_phone_photo_loads_upright(panel: TxPanel, tmp_path: Path) -> None:
+    """Portrait phone photo: landscape pixels plus an EXIF orientation tag."""
+    photo = Image.new("RGB", (400, 300), "blue")
+    photo.paste("red", (0, 0, 200, 300))
+    exif = Image.Exif()
+    exif[0x0112] = 6  # rotate 90 degrees clockwise to view
+    path = tmp_path / "phone.jpg"
+    photo.save(path, exif=exif)
+
+    panel.load_image(path)
+    assert panel._current_image.size == (300, 400)
+    r, _g, b = panel._current_image.getpixel((150, 20))
+    assert r > 200 and b < 60  # what was left is now on top
+    assert panel._preview_source.width() < panel._preview_source.height()

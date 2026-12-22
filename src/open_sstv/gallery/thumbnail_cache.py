@@ -23,6 +23,8 @@ from pathlib import Path
 import platformdirs
 from PIL import Image
 
+from open_sstv.image_io import upright
+
 _log = logging.getLogger(__name__)
 
 _APP_NAME = "open_sstv"
@@ -82,7 +84,7 @@ class ThumbnailCache:
         try:
             with Image.open(image_path) as im:
                 im.draft("RGB", self._size)  # fast pre-scale for big JPEGs
-                im = im.convert("RGB")
+                im = upright(im).convert("RGB")
                 im.thumbnail(self._size)  # in place, preserves aspect ratio
                 # Write to a UNIQUE temp sibling then atomically rename, so a
                 # concurrent reader never sees a half-written PNG AND two

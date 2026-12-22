@@ -653,8 +653,8 @@ _PAGE = """<!doctype html>
         body: JSON.stringify(Object.assign({ client: clientId }, extra || {})),
       });
       let body = {}; try { body = await res.json(); } catch {}
-      return { ok: res.ok, body };
-    } catch { return { ok: false, body: {} }; }
+      return { ok: res.ok, status: res.status, body };
+    } catch { return { ok: false, status: 0, body: {} }; }   // status 0: no answer
   }
   function txErrorText(code) {
     return ({
@@ -667,18 +667,30 @@ _PAGE = """<!doctype html>
       cooldown: "Please wait a few seconds between transmissions.",
     })[code] || ("Transmit request refused" + (code ? " (" + code + ")" : "") + ".");
   }
+  function txConfirmErrorText(r) {
+    // No answer: the station may or may not have started. Say so.
+    if (!r.status) return "No answer from the station — check whether it is transmitting.";
+    return txErrorText(r.body && r.body.error);
+  }
   function startHb() {
     if (hbTimer) return;
-    // 1.5 s keeps the lease alive (< 15 s) and satisfies the dead-man's-
-    // switch during TX (< 2.5 s). Stop heartbeating → the station unkeys.
+    // The station unkeys after 2.5 s without a heartbeat during TX (and
+    // drops the lease after 15 s). Three beats fit in that, so one or two
+    // lost on a poor link don't end the transmission. A beat that got no
+    // answer is simply followed by the next; only the station saying no
+    // means control is gone.
     hbTimer = setInterval(async () => {
       const r = await txPost("heartbeat");
-      if (!r.ok) { iHold = false; stopHb(); renderTx(); return; }
+      if (!hbTimer) return;   // released while this one was in flight
+      if (!r.ok) {
+        if (r.status) { iHold = false; stopHb(); renderTx(); }
+        return;
+      }
       // Flash the on-air heartbeat indicator so the operator sees the link
       // is alive (and the dead-man's-switch is being fed).
       const d = $("onairHb").querySelector(".d");
       d.style.opacity = "0.25"; setTimeout(() => { d.style.opacity = "1"; }, 160);
-    }, 1500);
+    }, 700);
   }
   function stopHb() { if (hbTimer) { clearInterval(hbTimer); hbTimer = null; } }
 
@@ -711,7 +723,8 @@ _PAGE = """<!doctype html>
       alert(txErrorText(req.body && req.body.error));
       return;
     }
-    await txPost("confirm", { token: req.body.token });  // tx.state SSE flips to on-air
+    const ok = await txPost("confirm", { token: req.body.token });  // tx.state SSE flips to on-air
+    if (!ok.ok) alert(txConfirmErrorText(ok));
   });
   $("onairAbort").addEventListener("click", abortTx);
 
@@ -988,7 +1001,8 @@ _PAGE = """<!doctype html>
     if (!req.ok || !req.body.token) { cHint(txErrorText(req.body && req.body.error), true); return; }
     const mn = $("cMode").selectedOptions[0] ? $("cMode").selectedOptions[0].text : "";
     txSendingLabel = "composed image · " + mn;
-    await txPost("confirm", { token: req.body.token });   // → ON AIR takeover
+    const ok = await txPost("confirm", { token: req.body.token });   // → ON AIR takeover
+    if (!ok.ok) { cHint(txConfirmErrorText(ok), true); return; }
     cHint("Transmitting…");
   }
   $("cCamera").addEventListener("click", startCamera);

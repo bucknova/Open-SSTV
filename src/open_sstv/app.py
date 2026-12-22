@@ -548,7 +548,7 @@ def main(argv: list[str] | None = None) -> int:
         missing = str(exc).replace("No module named ", "").strip("'\"")
         print(
             f"Error: required dependency '{missing}' is not installed.\n"
-            f"Install all dependencies with:  pip install open-sstv",
+            f"Install it in the same environment with:  pip install {missing}",
             file=sys.stderr,
         )
         return 1
@@ -637,8 +637,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # Start with ManualRig (no-op). The user clicks "Connect Rig" in
     # the radio panel to establish a live rigctld link at runtime.
+    from open_sstv.config.store import unreadable_config  # noqa: PLC0415
+
     window = MainWindow(
-        config=startup_config, config_corrupt_backup=corrupt_backup
+        config=startup_config,
+        config_corrupt_backup=corrupt_backup,
+        config_unreadable=unreadable_config(),
     )
     if _missing_assets:
         # Surface the warning to the user via the status bar too —
@@ -655,7 +659,7 @@ def main(argv: list[str] | None = None) -> int:
     # other than the user clicking X (Ctrl-C, signal, etc.), make sure
     # the window's closeEvent fires so the TX worker thread shuts down
     # cleanly instead of being destroyed mid-run.
-    app.aboutToQuit.connect(window.close)
+    app.aboutToQuit.connect(window.close_without_prompts)
 
     # Route SIGTERM (systemd stop, kill PID, logout), SIGINT (Ctrl-C) and
     # SIGHUP (terminal closed) through Qt's event loop, so closeEvent fires

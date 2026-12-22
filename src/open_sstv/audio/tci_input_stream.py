@@ -67,6 +67,9 @@ class TciInputStreamWorker(QObject):
     stopped = Signal()
     error = Signal(str)
     stream_error = Signal(str)     # emitted on connection loss
+    #: The rate of the audio that follows, emitted before the first
+    #: ``chunk_ready`` and again whenever the server switches rate.
+    sample_rate_changed = Signal(int)
     #: Ends every ``stop()`` call, running or not — see the matching
     #: signal on ``InputStreamWorker`` (v0.6.14 audit UI-M6).
     stop_finished = Signal()
@@ -74,7 +77,12 @@ class TciInputStreamWorker(QObject):
     def __init__(self, tci_rig: object, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._rig = tci_rig  # TciRig — we use .connection
-        self._queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
+        #: ``(samples, sample_rate)`` — the rate travels with each chunk, so
+        #: a change takes effect at the right point in the stream.
+        self._queue: queue.Queue[tuple[np.ndarray, int]] = queue.Queue(
+            maxsize=_QUEUE_MAXSIZE
+        )
+        self._stream_rate: int | None = None
         self._timer: QTimer | None = None
         self._running: bool = False
         self._dropped_chunks: int = 0
@@ -115,6 +123,7 @@ class TciInputStreamWorker(QObject):
         self._running = True
         self._last_chunk_monotonic = time.monotonic()
         self._stall_reported = False
+        self._stream_rate = None
 
         # Drain stale chunks from a previous session.
         while not self._queue.empty():
@@ -200,7 +209,7 @@ class TciInputStreamWorker(QObject):
 
     # === internal ===
 
-    def _audio_callback(self, samples: np.ndarray, sample_rate: int) -> None:  # noqa: ARG002
+    def _audio_callback(self, samples: np.ndarray, sample_rate: int) -> None:
         """Called on the WebSocket recv thread for each binary audio frame.
 
         ``samples`` is already float32 mono, decoded by ``TciConnection``.
@@ -218,7 +227,7 @@ class TciInputStreamWorker(QObject):
         if q is None:
             return
         try:
-            q.put_nowait(samples)
+            q.put_nowait((samples, sample_rate))
         except queue.Full:
             lock = getattr(self, "_drop_lock", None)
             if lock is None:
@@ -231,9 +240,12 @@ class TciInputStreamWorker(QObject):
         drained = 0
         while True:
             try:
-                chunk = self._queue.get_nowait()
+                chunk, rate = self._queue.get_nowait()
             except queue.Empty:
                 break
+            if rate != self._stream_rate:
+                self._stream_rate = rate
+                self.sample_rate_changed.emit(rate)
             self.chunk_ready.emit(chunk)
             drained += 1
 

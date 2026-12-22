@@ -62,6 +62,7 @@ from pysstv.sstv import (
 )
 
 from open_sstv.core.modes import MODE_TABLE, Mode
+from open_sstv.image_io import upright
 
 if TYPE_CHECKING:
     from os import PathLike
@@ -377,7 +378,7 @@ def encode(
         pil_image = image
     else:
         try:
-            pil_image = Image.open(image)
+            pil_image = upright(Image.open(image))
         except Image.DecompressionBombError as exc:
             msg = f"Refusing to encode oversized image {image!r}: {exc}"
             raise ValueError(msg) from exc

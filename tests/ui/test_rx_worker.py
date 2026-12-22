@@ -988,3 +988,27 @@ class TestWatchdogBudgetsHonourTheSetting:
             for mode in MODE_TABLE:
                 total, line = self._budgets(mode, floor)
                 assert total > line, f"{mode.value} @ {floor}s: total <= line"
+
+
+def test_two_images_finished_in_one_flush(qapp) -> None:
+    """The decoder keeps only the last image's audio: don't pair it with the
+    first image, and don't crash on the second."""
+    worker = RxWorker(sample_rate=48_000, flush_samples=100)
+    first, second = Image.new("RGB", (4, 4), "red"), Image.new("RGB", (4, 4), "blue")
+    audio = np.ones(10)
+    worker._decoder = MagicMock()
+    worker._decoder.feed.return_value = [
+        ImageStarted(mode=Mode.ROBOT_36, vis_code=8),
+        ImageComplete(image=first, mode=Mode.ROBOT_36, vis_code=8),
+        ImageStarted(mode=Mode.MARTIN_M2, vis_code=40),
+        ImageComplete(image=second, mode=Mode.MARTIN_M2, vis_code=40),
+    ]
+    worker._decoder.consume_last_buffer.side_effect = [audio, None]
+    log = _record_signals(worker)
+    saved: list[Mode] = []
+    worker.rx_audio_ready.connect(lambda _a, mode, _v, _r: saved.append(mode))
+
+    worker.feed_chunk(np.zeros(200, dtype=np.float32))
+
+    assert [img for img, _m, _v in log["image_complete"]] == [first, second]
+    assert saved == [Mode.MARTIN_M2]

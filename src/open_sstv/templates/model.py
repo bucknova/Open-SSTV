@@ -79,6 +79,7 @@ class LayerBase:
     offset_y_pct: float = 0.0
     width_pct: float | None = None
     height_pct: float | None = None
+    #: Clockwise, about the centre of the drawn layer.
     rotation_deg: float = 0.0
 
 

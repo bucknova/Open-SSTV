@@ -19,8 +19,8 @@
 # macOS Intel is intentionally excluded — GitHub's ``macos-13`` runner
 # pool has long queue times that stall releases, and Apple Silicon is
 # the dominant modern Mac target.  Intel users on macOS can still
-# install via ``pipx install open-sstv`` until a Universal2 build is
-# wired up.
+# install with ``pipx`` from the source archive (see README) until a
+# Universal2 build is wired up.
 #
 # On tag pushes all of the above are also attached to a public GitHub Release.
 #
@@ -126,7 +126,7 @@ jobs:
             appimage_arch: aarch64
 
           - name: macOS Apple Silicon
-            runner: macos-14
+            runner: macos-latest
             artifact: open-sstv-macos-arm64
 
     steps:
@@ -200,7 +200,9 @@ jobs:
       - name: Install project + PyInstaller
         run: |
           python -m pip install --upgrade pip
-          pip install -e .
+          # flac: Settings offers FLAC recording, and a download can't be
+          # fixed with pip.  The step after the build checks it got in.
+          pip install -e ".[flac]"
           # Exact pins (S-M6): a new upload to PyPI can't silently land in a
           # release binary.  Bump deliberately.
           pip install pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.8
@@ -293,6 +295,13 @@ jobs:
           fi
           [ -f "$exe" ] || { echo "ERROR: $exe not found"; exit 1; }
           echo "OK: $exe ($(du -sh "$exe" | cut -f1))"
+
+      - name: Verify FLAC support is bundled
+        shell: bash
+        run: |
+          LIB=$(find dist -name '*sndfile*' \( -name '*.dll' -o -name '*.dylib' -o -name '*.so*' \) | head -n1)
+          [ -n "${LIB}" ] || { echo "ERROR: no libsndfile in the bundle"; exit 1; }
+          echo "bundled: ${LIB}"
 
       # ── 6a. Package: Windows ───────────────────────────────────────────────
       - name: Zip (Windows)
