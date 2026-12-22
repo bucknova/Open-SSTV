@@ -99,6 +99,7 @@ from open_sstv.core.decoder import (
     DecodeError,
     Decoder,
     ImageComplete,
+    ImageInterrupted,
     ImageProgress,
     ImageStarted,
     decode_wav,
@@ -140,7 +141,7 @@ DEFAULT_PTT_DELAY_S = 0.2
 #: lines).
 #:
 #: **Incremental path, IDLE** — 1 s.  The 0.1 s "paint-as-you-go"
-#: cadence below would call ``detect_vis`` 10× per second on a rolling
+#: cadence below would call ``detect_vis_afc`` 10× per second on a rolling
 #: noisy pre-VIS buffer.  Each call is an independent chance for a
 #: noise-triggered *unknown-VIS false positive*, and on that path
 #: ``Decoder._feed_idle`` trims the buffer past ``vis_end`` — which can
@@ -248,6 +249,11 @@ _RX_WATCHDOG_TICK_MS: int = 2000
 #: the next idle-state flush.  10 s is a comfortable reading
 #: window without stalling real user feedback indefinitely.
 _RX_POST_WATCHDOG_COOLDOWN_S: float = 10.0
+
+#: An image that a new VIS header interrupts is kept (sent to the
+#: gallery with its recording) once it has this many lines; fewer is
+#: treated as a false start and dropped.
+_TAKEOVER_KEEP_MIN_LINES: int = 8
 
 #: Sentinel carried on ``status_update`` for the periodic "still listening"
 #: heartbeat (fired ~1/s while capturing but not yet decoding).  It is a
@@ -1894,6 +1900,8 @@ class RxWorker(QObject):
             sample_rate,
             weak_signal=weak_signal,
             incremental_decode=incremental_decode,
+            # Use line sync (``sync_detect``) if Weak-signal mode is on and VIS fails.
+            sync_start=weak_signal,
         )
         self._decoder.set_cancel_event(self._cancel_event)
         self._scratch: list[NDArray[np.float64]] = []
@@ -1951,7 +1959,7 @@ class RxWorker(QObject):
 
     @Slot(bool)
     def set_weak_signal(self, enabled: bool) -> None:
-        """Enable or disable weak-signal VIS detection mode.
+        """Toggle relaxed VIS detection, sync start, and VIS takeover.
 
         Decorated ``@Slot(bool)`` so the GUI thread can dispatch this
         via a queued signal connection, guaranteeing the decoder rebuild
@@ -1998,10 +2006,9 @@ class RxWorker(QObject):
 
         When *enabled* is ``True``, ``_dispatch`` runs ``decode_wav`` on the
         retained raw buffer after a complete image and uses the result if the
-        mode matches.  This applies a global least-squares slant fit that can
-        improve images from rigs with slight clock drift, but degrades images
-        from weak/noisy signals where false-positive sync candidates corrupt
-        the polyfit.  Off by default (progressive decode is used as-is).
+        mode matches. ``decode_wav`` uses a whole-image fit (``core.sync_tracker``)
+        to refine timing even for early rows. By default, the progressive
+        image is retained.
 
         Decorated ``@Slot(bool)`` (OP-09) so MainWindow can dispatch via a
         queued signal connection, keeping the "all config changes run on
@@ -2089,6 +2096,7 @@ class RxWorker(QObject):
             self._sample_rate,
             weak_signal=self._weak_signal,
             incremental_decode=self._incremental_decode,
+            sync_start=self._weak_signal,
         )
         self._decoder.set_cancel_event(self._cancel_event)
         # OP2-16: discard pre-change audio so the new decoder doesn't see
@@ -2345,10 +2353,9 @@ class RxWorker(QObject):
            configurable (default 5 s) via Settings → Receive so
            operators can tune it for their propagation conditions.
 
-        On trip, emit a truncated ``image_complete`` carrying whatever
-        lines we managed to decode so the user still gets the partial
-        image in their gallery, then call ``_decoder.reset()`` and
-        return the worker to IDLE for the next VIS.
+        On timeout, emit ``rx_audio_ready`` before ``image_complete`` so the
+        gallery receives the partial image with its recording. Call
+        ``_decoder.reset()`` and return to IDLE.
         """
         if self._decoding_mode is None:
             # Shouldn't happen — _decoding is True but no mode recorded.
@@ -2401,12 +2408,7 @@ class RxWorker(QObject):
         # truncated to the mode's native resolution (already is —
         # every progressive image is full-sized with black rows for
         # the un-decoded tail).
-        if self._last_progress_image is not None and self._last_progress_lines > 0:
-            self.image_complete.emit(
-                self._last_progress_image,
-                self._decoding_mode,
-                self._decoding_vis,
-            )
+        if self._keep_partial_image(self._decoder.partial_buffer()):
             self.status_update.emit(
                 f"Decode timed out ({reason}) — kept partial "
                 f"{self._last_progress_lines}/{self._decoding_lines_total} lines."
@@ -2428,6 +2430,31 @@ class RxWorker(QObject):
         # status update — otherwise the timeout message is
         # overwritten before the user can read it.
         self._watchdog_trip_time = now
+
+    def _keep_partial_image(self, raw: object) -> bool:
+        """Send the last progress image to the gallery as a cut-short image.
+
+        Emits ``rx_audio_ready`` with ``raw`` (when it is a non-empty
+        recording) and then ``image_complete``, so the main window pairs
+        the two. Returns ``False``, emitting nothing, if no line was
+        decoded. ``raw`` is not copied: it can be up to ~170 MB (PD-290 at
+        the buffer cap), and the decoder replaces its buffer rather than
+        changing it.
+        """
+        if (
+            self._last_progress_image is None
+            or self._last_progress_lines <= 0
+            or self._decoding_mode is None
+        ):
+            return False
+        if isinstance(raw, np.ndarray) and raw.size > 0:
+            self.rx_audio_ready.emit(
+                raw, self._decoding_mode, self._decoding_vis, self._sample_rate
+            )
+        self.image_complete.emit(
+            self._last_progress_image, self._decoding_mode, self._decoding_vis
+        )
+        return True
 
     def _reset_watchdog_state(self) -> None:
         """Clear the per-transmission watchdog tracking fields.
@@ -2545,25 +2572,9 @@ class RxWorker(QObject):
                 )
             final_image = event.image
             if self._final_slant_correction:
-                # Opt-in: run a full single-pass re-decode with global
-                # least-squares slant correction.  Helpful for clean signals
-                # with clock drift; harmful for weak/noisy signals where
-                # false-positive syncs corrupt the polyfit.
-                #
-                # Robot 36 is excluded because the re-decode would gain
-                # nothing: decode_wav builds Robot 36's grid with the same
-                # walk (no least-squares slant fit, OP2-15) and the same
-                # slowrx sampler / colour matrix (core.robot36_dsp) as the
-                # live path (v0.6.14 audit nit: this comment used to claim
-                # a different colour pipeline).  Users who need slant
-                # correction for Robot 36 should use a hardware or software
-                # sample-rate lock instead.
-                if event.mode == Mode.ROBOT_36:
-                    _log.debug(
-                        "slant-correction re-decode skipped for Robot 36 "
-                        "(decode_wav does not slant-fit Robot 36)"
-                    )
-                elif self._cancel_event.is_set():
+                # For final slant correction, ``decode_wav`` uses the entire
+                # recording to refine the live line positions (``sync_tracker``).
+                if self._cancel_event.is_set():
                     # Stop / RX-reset was requested while the worker was
                     # mid-dispatch.  ``decode_wav`` doesn't honour the
                     # cancel event itself, and a Pasokon P7 re-decode
@@ -2596,6 +2607,12 @@ class RxWorker(QObject):
             # v0.1.36: clean completion — clear watchdog state so the
             # next VIS starts with a fresh deadline.
             self._reset_watchdog_state()
+        elif isinstance(event, ImageInterrupted):
+            # A new VIS header ended the current image. Keep it like a watchdog
+            # trip would, unless it is only a few lines (a false start); the
+            # new image's ImageStarted follows and resets the state.
+            if self._last_progress_lines >= _TAKEOVER_KEEP_MIN_LINES:
+                self._keep_partial_image(event.audio)
         elif isinstance(event, DecodeError):
             self.error.emit(event.message)
 
