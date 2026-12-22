@@ -18,8 +18,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Join an image in progress.** Turn on Weak-signal mode to receive the
   rest of an image if you tune in late or a fade hides the VIS header.
   After about 10 s, the first lines you received appear at the top.
-  If the next image's VIS header arrives before the joined image ends,
-  the joined image is saved before the new one starts.
+  When a new VIS header interrupts reception, the gallery keeps partial images
+  of 8 lines or more.
   Sync start identified the right mode in all 488 synthetic tests across
   22 modes, from 20 to −3 dB SNR in a 2500 Hz bandwidth, both on frequency
   and 90 Hz off. Ten minutes of white noise produced no false starts.
@@ -35,7 +35,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   In synthetic tests (SNR in a 2500 Hz bandwidth), photo quality improved
   by about 3.5 dB PSNR at 0–5 dB SNR and 1.5 dB at 10–15 dB. Graphics
   and text gained about 1–1.5 dB at 0–5 dB and showed little change at
-  10–15 dB. Both gained about 1.5–3 dB at 20–25 dB SNR. On air, two
+  10–15 dB. At 20–30 dB SNR, sharp images gained about 1–3 dB PSNR,
+  while very smooth images could lose about 1 dB. On air, two
   copies of the same Martin M2 image at about 11 dB SNR looked much the
   same with either filter.
 
@@ -57,10 +58,13 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   skips or repeats a fraction of a second of audio, or its clock
   wanders, the receiver finds the line timing again within a few lines.
   Before, the rest of the image smeared and then stopped.
-- **A fade near the end no longer cuts the image short.** Once three
-  quarters of the image is in, the receiver keeps drawing lines to the
-  end. They may be noisy, but the callsign at the bottom is often still
-  readable.
+- **A fade near the end no longer cuts the image short.** After three
+  quarters of the lines, the receiver continues drawing rows through a
+  fade. The callsign at the bottom often remains legible.
+- **Reception switches to the next image after signal loss.** Even with
+  Weak-signal mode off, a new VIS header can interrupt an unfinished
+  image once the receiver detects loss of line sync. The partial image
+  is saved first.
 - **Final slant correction works on weak signals and in Robot 36.**
   The second pass rejects false sync pulses when refining line timing.
   This option remains off by default.

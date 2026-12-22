@@ -356,3 +356,40 @@ def test_demod_bandwidth_as_sharp_as_hilbert(mode_name: str) -> None:
     for snr in (8.0, 12.0):
         chosen = mse(baseband_frequency(audio, fs, bandwidth_hz=demod_bandwidth_for_snr(snr, spec)))
         assert 10 * math.log10(hilbert / chosen) > -0.3
+
+
+@pytest.mark.parametrize("mode_name", ["martin_m1", "scottie_s2", "robot_36", "pd_120"])
+def test_demod_bandwidth_keeps_soft_images_clean(mode_name: str) -> None:
+    """A smooth picture has no edges to gain from a wide cutoff, only noise
+    to lose. At 20 dB SNR the chosen one stays near the old demodulator;
+    a table tuned on sharp graphics alone lost 1 to 2 dB here."""
+    from PIL import Image
+
+    from open_sstv.core import decoder as dec
+    from open_sstv.core.dsp_utils import sstv_bandpass
+    from open_sstv.core.encoder import encode
+    from open_sstv.core.modes import MODE_TABLE, Mode
+    from open_sstv.core.sync import first_sync_offset_samples
+
+    fs = 48_000
+    snr = 20.0
+    mode = Mode(mode_name)
+    spec = MODE_TABLE[mode]
+    h, w = spec.display_height, spec.width
+    y, x = np.mgrid[0:h, 0:w]
+    ref = np.stack([x / w, y / h, (x / w + 1 - y / h) / 2], axis=-1) * 200 + 28
+    img = Image.fromarray(ref.round().astype(np.uint8))
+    audio = encode(img, mode, sample_rate=fs).astype(np.float64) / 32768.0
+    var = float(np.mean(audio**2)) / 10 ** (snr / 10) * (fs / 2) / 2500
+    noisy = audio + np.random.default_rng(3).normal(0.0, np.sqrt(var), audio.size)
+    first = 0.910 * fs + first_sync_offset_samples(spec, fs)
+    period = spec.line_time_ms / 1000.0 * fs
+    grid = [int(round(first + k * period)) for k in range(spec.height)]
+
+    def mse(inst: np.ndarray) -> float:
+        out = np.asarray(dec._PIXEL_DECODERS[mode](inst, fs, spec, grid).convert("RGB"))
+        return float(np.mean((out.astype(np.float64) - ref) ** 2))
+
+    hilbert = mse(instantaneous_frequency(sstv_bandpass(noisy, fs), fs))
+    chosen = mse(baseband_frequency(noisy, fs, bandwidth_hz=demod_bandwidth_for_snr(snr, spec)))
+    assert 10 * math.log10(hilbert / chosen) > -0.6

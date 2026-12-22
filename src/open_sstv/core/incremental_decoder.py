@@ -125,6 +125,12 @@ class IncrementalDecoder(Protocol):
     @property
     def total_fed(self) -> int: ...
 
+    @property
+    def signal_lost(self) -> bool: ...
+
+    @property
+    def lost_window_s(self) -> float: ...
+
     def feed(self, chunk: NDArray) -> list[tuple[int, NDArray[np.uint8]]]: ...
 
     def get_image(self) -> Image.Image: ...
@@ -325,6 +331,16 @@ class IncrementalDecoderBase:
     def complete(self) -> bool:
         """True when all image rows have been decoded."""
         return self._syncs_consumed >= self._grid_len
+
+    @property
+    def signal_lost(self) -> bool:
+        """True while the recent lines show no consistent sync."""
+        return self._tracker.signal_lost()
+
+    @property
+    def lost_window_s(self) -> float:
+        """Seconds of lines ``signal_lost`` judges, so how late it can be."""
+        return self._tracker.lost_window_s
 
     def get_image(self) -> Image.Image:
         """Return the current image (partial until ``complete`` is True)."""

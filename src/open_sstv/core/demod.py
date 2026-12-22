@@ -83,10 +83,14 @@ SSTV_CENTER_HZ: float = (SSTV_BLACK_HZ + SSTV_WHITE_HZ) / 2.0
 #: and varies little by mode. Measurements cover Martin M1,
 #: Scottie S1, PD 120, and Robot 36 decoded on the exact line grid and
 #: scored against the source image (noise model in ``scripts/weak_signal_bench.py``).
+#: From 17 to 30 dB the best cutoff depends on the picture: sharp graphics
+#: gain from a wider one, smooth photos lose to the extra noise. These values
+#: are a compromise. At 20 dB, soft pictures stay within ~0.6 dB of the
+#: Hilbert demodulator, where 950 Hz lost 1.1 to 1.9 dB.
 #: The cutoff stays at its minimum below 8 dB. The upper limit excludes
 #: mains hum and other low-frequency audio.
 _DEMOD_BW_SNR_DB: tuple[float, ...] = (8.0, 14.0, 17.0, 20.0, 25.0, 30.0, 35.0)
-_DEMOD_BW_HZ: tuple[float, ...] = (500.0, 650.0, 800.0, 950.0, 1100.0, 1250.0, 1400.0)
+_DEMOD_BW_HZ: tuple[float, ...] = (500.0, 650.0, 750.0, 800.0, 900.0, 1000.0, 1400.0)
 
 #: For a known mode, the cutoff floor preserves callsign legibility by
 #: matching the blur of the bandpass and Hilbert demodulator

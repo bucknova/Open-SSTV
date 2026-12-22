@@ -1013,6 +1013,45 @@ def test_vis_takes_over_from_sync_start() -> None:
     assert max(dx_lines) >= 8
 
 
+@pytest.mark.parametrize(("lines", "gap_s"), [(200, 10.0), (200, 3.0), (120, 10.0)])
+def test_vis_takes_over_from_a_lost_image(lines: int, gap_s: float) -> None:
+    """An image whose signal stops must not hide the next one. Past three
+    quarters of the lines the decoder keeps filling rows with noise; before
+    that it stalls. Either way the next VIS starts its image, and
+    ``ImageInterrupted`` hands over the partial one. With the 3 s gap the
+    header has passed before the loss is noticed."""
+    fs = 48_000
+    spec = MODE_TABLE[Mode.MARTIN_M2]
+    first = _to_float(encode(_colour_blocks(320, 256), Mode.MARTIN_M2, sample_rate=fs))
+    cut = first[: int((0.910 + lines * spec.line_time_ms / 1000.0) * fs)]
+    src = _colour_blocks(320, 240)
+    second = _to_float(encode(src, Mode.ROBOT_36, sample_rate=fs))
+    audio = _hf_noise(
+        np.concatenate([cut, np.zeros(int(gap_s * fs)), second, np.zeros(fs)]), 15.0
+    )
+
+    events = [e for e in _live_events(audio) if not isinstance(e, ImageProgress)]
+    assert [type(e) for e in events] == [
+        ImageStarted, ImageInterrupted, ImageStarted, ImageComplete,
+    ]
+    assert events[1].mode == Mode.MARTIN_M2
+    assert events[1].audio is not None and events[1].audio.size >= cut.size
+    assert events[3].mode == Mode.ROBOT_36
+    assert _mean_abs_luma_error(events[3].image, src) < 25.0
+
+
+def test_lost_image_does_not_restart_from_its_own_vis() -> None:
+    """A header followed by noise is lost within the look-back window, which
+    then still holds that header. It must not start the image again."""
+    fs = 48_000
+    head = _to_float(encode(_colour_blocks(320, 256), Mode.MARTIN_M2, sample_rate=fs))
+    sig = np.concatenate([head[: int(1.2 * fs)], np.zeros(15 * fs)])
+    rng = np.random.default_rng(1)
+    events = _live_events(sig + rng.normal(0.0, 0.1, sig.size))
+    assert len([e for e in events if isinstance(e, ImageStarted)]) == 1
+    assert not [e for e in events if isinstance(e, ImageInterrupted)]
+
+
 def test_vis_watch_window_stays_bounded() -> None:
     """The VIS hunt kept up during a sync-start image looks at the last
     few seconds only. Its window once grew with the image, so each check

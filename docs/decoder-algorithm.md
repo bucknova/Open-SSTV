@@ -166,10 +166,19 @@ In Weak-signal mode, the receive worker uses ``Decoder(sync_start=True)``.
 The live decoder retains 12 s of idle audio, enough for nine Scottie DX
 lines. It checks every 2 s and needs 9.5 s of audio to identify a mode.
 Each search takes about 80 ms. The first detected line starts where a
-VIS header would end. Rows fill from the top until the RX watchdog ends a
-partial image or a known VIS starts a new one. Either way the partial
-image goes to the gallery (with its recording, when audio saving is on),
-unless a VIS cuts it off within 8 lines: that is taken as a false start.
+VIS header would end. Rows fill from the top. A recognised VIS header
+can interrupt an image joined by sync start even while line sync is stable.
+
+After loss of line sync, a new VIS header can interrupt any live image,
+even with Weak-signal mode off. The first search after sync loss covers
+buffered audio from the outage, including any header that arrived before
+the receiver detected the loss.
+It excludes the current image's own header.
+
+The gallery keeps partial images when the RX watchdog stops reception
+or a new VIS header starts another image. In the latter case, at least
+8 lines are required. If audio saving is on, the recording accompanies
+the partial image.
 
 If no known header is present, ``decode_wav`` always searches 12 s
 windows. It returns ``None`` if fewer lines remain than the mode requires.
@@ -196,8 +205,13 @@ in which case the default cutoff is ±700 Hz before applying the mode
 minimum. Live decoding uses the same cutoff for every line window.
 
 ``demod.demod_bandwidth_for_snr(snr_db, spec)`` interpolates between
-measured cutoffs, including ±500 Hz through 8 dB SNR, ±950 Hz at 20 dB,
-and ±1400 Hz from 35 dB up. A minimum cutoff preserves text sharpness
+measured cutoffs of ±500 Hz through 8 dB SNR, ±650 Hz at 14 dB,
+±750 Hz at 17 dB, ±800 Hz at 20 dB, ±900 Hz at 25 dB, ±1000 Hz at
+30 dB, and ±1400 Hz from 35 dB up. The cutoffs from 17 to 30 dB
+balance edge sharpness against noise in smooth areas. Wider filters
+preserve more fine detail but admit more noise.
+
+A minimum cutoff preserves text sharpness
 for each mode. It depends on luma pixel time (colour pixel time for RGB).
 Matching the previous bandpass and Hilbert demodulator's error on a
 clean test card of sharp bars gave floors of about ±740–776 Hz for
@@ -220,9 +234,12 @@ Robot 36, mean luma error fell from 44 to 29.
 Tests used exact line timing, the source image as reference, and SNR in
 2500 Hz. Compared with the previous demodulator, photos gained about
 3.5 dB PSNR at 0–5 dB SNR and 1.5 dB at 10–15 dB. Graphics and text
-gained about 1–1.5 dB at 0–5 dB and changed little at 10–15 dB. Both
-gained about 1.5–3 dB at 20–25 dB. No combination of mode, SNR, and
-image lost more than 0.3 dB.
+gained about 1–1.5 dB at 0–5 dB and changed little at 10–15 dB.
+At 20, 25, and 30 dB SNR in white noise, mean PSNR rose by 1.0, 1.6,
+and 2.7 dB for a sharp test image and fell by 0.3, 1.1, and 1.1 dB for
+a smooth gradient. These averages cover Robot 36, Scottie S2, Martin M1,
+and PD 120. The largest individual loss was 1.9 dB for the gradient at
+30 dB SNR.
 
 ## Line timing
 
@@ -265,9 +282,10 @@ on air were replayed (late) audio.
 If the median peak distance from the current fit exceeds 45 % of the
 search half-width, live decoding stops producing rows and the RX
 watchdog retains the partial image. Noise gives a median near 50 %.
-Tracked signals stay below about 25 % even at −6 dB. Once three
-quarters of the lines are in, live decoding continues to the end after
-``signal_lost``. Those rows are noisy but often hold the callsign.
+Tracked signals stay below about 25 % even at −6 dB. After three
+quarters of the lines, live decoding continues through signal loss
+until the last row or the next recognised VIS header. The callsign
+often remains legible in the noisy rows.
 
 A fixed 0.25 ms tolerance against each original prediction ended a
 0 dB Martin image at line 24 while the fit was settling. It also ended

@@ -788,7 +788,9 @@ class ImageComplete:
 
 @dataclass(frozen=True, slots=True)
 class ImageInterrupted:
-    """Emitted when a VIS header ends a sync-start image early.
+    """Emitted when a new VIS header ends the current image early.
+
+    Happens to a sync start, or to any image whose signal was lost.
 
     Comes just before the new image's ``ImageStarted``. ``audio`` is the
     interrupted image's recording (``None`` if there was none), so the
@@ -857,7 +859,8 @@ class Decoder:
     ``_SYNC_WINDOW_S`` of idle audio every ``_SYNC_CHECK_INTERVAL_S``.
     Decoding starts at the first detected line. The RX watchdog ends
     the image if too few lines arrive. If ``_watch_for_vis`` detects a
-    known VIS, ``ImageInterrupted`` ends the sync-start image and the new
+    known VIS during a sync start, or during any image whose signal is
+    lost, ``ImageInterrupted`` ends the current image and the new
     image's ``ImageStarted`` follows it, with no ``ImageComplete``.
     """
 
@@ -885,6 +888,8 @@ class Decoder:
         self._vis_watch: list[np.ndarray] = []
         self._vis_watch_n: int = 0
         self._since_vis_watch: int = 0
+        # Whether the last VIS check found the signal lost.
+        self._was_lost: bool = False
         self._incremental_decode = incremental_decode
         self._buffer: list[np.ndarray] = []
         self._state = _DecoderState.IDLE
@@ -1029,7 +1034,7 @@ class Decoder:
             if self._sync_start and arr.size > 0:
                 self._push_sync_history(arr)
             return self._feed_idle(self._joined())
-        if self._from_sync_start and arr.size > 0:
+        if arr.size > 0:
             took_over = self._watch_for_vis(arr)
             if took_over is not None:
                 return took_over
@@ -1082,26 +1087,34 @@ class Decoder:
         )
 
     def _watch_for_vis(self, arr: NDArray[np.float64]) -> list[DecoderEvent] | None:
-        """Switch from a sync start to a known VIS header if one appears.
+        """Switch to a known VIS header that arrives during an image.
 
-        Every ``_VIS_WATCH_INTERVAL_S``, search the last ``_IDLE_WINDOW_S``
-        of audio as in IDLE. Return ``None`` to continue the current image,
-        or return events for the new image from that window, led by
-        ``ImageInterrupted`` for the previous image.
+        Applies to a sync start, and to any image once its signal is lost.
+        Every ``_VIS_WATCH_INTERVAL_S``, search recent audio as in IDLE.
+        Return ``None`` to continue the current image, or return events for
+        the new image from that audio, led by ``ImageInterrupted`` for the
+        previous image.
         """
-        self._vis_watch.append(arr)
-        self._vis_watch_n += arr.size
         self._since_vis_watch += arr.size
-        cap = int(_IDLE_WINDOW_S * self._fs)
-        while self._vis_watch_n - self._vis_watch[0].size >= cap:
-            self._vis_watch_n -= self._vis_watch.pop(0).size
+        if self._from_sync_start:
+            self._vis_watch.append(arr)
+            self._vis_watch_n += arr.size
+            cap = int(_IDLE_WINDOW_S * self._fs)
+            while self._vis_watch_n - self._vis_watch[0].size >= cap:
+                self._vis_watch_n -= self._vis_watch.pop(0).size
         if self._since_vis_watch < int(_VIS_WATCH_INTERVAL_S * self._fs):
             return None
         self._since_vis_watch = 0
-        # Trim to ``cap`` samples even if the entire window is in one chunk.
-        window = np.concatenate(self._vis_watch)[-cap:]
-        self._vis_watch = [window]
-        self._vis_watch_n = window.size
+        if self._from_sync_start:
+            # Trim to ``cap`` samples even if the entire window is in one chunk.
+            window = np.concatenate(self._vis_watch)[-cap:]
+            self._vis_watch = [window]
+            self._vis_watch_n = window.size
+        else:
+            lost_window = self._lost_signal_window()
+            if lost_window is None:
+                return None
+            window = lost_window
         vis_result = detect_vis_afc(
             _bandpass(window, self._fs), self._fs, weak_signal=self._weak_signal
         )
@@ -1111,7 +1124,7 @@ class Decoder:
         if mode is None:
             return None
         _log.info(
-            "VIS for %s while decoding a sync-start %s; switching to it",
+            "VIS for %s while decoding %s; switching to it",
             mode.value,
             self._mode.value if self._mode is not None else "image",
         )
@@ -1131,6 +1144,22 @@ class Decoder:
             demod_bandwidth_for_snr(vis_result.snr_db, MODE_TABLE[mode]),
         )
         return [interrupted, *started]
+
+    def _lost_signal_window(self) -> NDArray[np.float64] | None:
+        """Return the audio to search for a VIS, or ``None`` while in sync."""
+        dec = self._incremental_dec
+        if dec is None or not dec.signal_lost:
+            self._was_lost = False
+            return None
+        # The loss shows only once most of the tracker's window is bad, so a
+        # header may already have passed. Look back over it the first time.
+        back_s = _IDLE_WINDOW_S + (0.0 if self._was_lost else dec.lost_window_s)
+        self._was_lost = True
+        n = int(back_s * self._fs)
+        if not self._retained_buffer_trimmed:
+            # Leave out this image's own header, or it would restart itself.
+            n = min(n, self._buffered - self._vis_end)
+        return self._tail(n) if n > 0 else None
 
     def _push_sync_history(self, arr: NDArray) -> None:
         """Keep the last ``_SYNC_WINDOW_S`` of idle audio for sync detection."""
@@ -1450,11 +1479,23 @@ class Decoder:
         self._vis_watch = []
         self._vis_watch_n = 0
         self._since_vis_watch = 0
+        self._was_lost = False
 
     def _set_buffer(self, arr: NDArray) -> None:
         """Replace the buffered audio with ``arr`` (keeps the count right)."""
         self._buffer = [arr]
         self._buffered = int(arr.size)
+
+    def _tail(self, n: int) -> NDArray[np.float64]:
+        """The last ``n`` buffered samples, without joining the whole buffer."""
+        parts: list[np.ndarray] = []
+        have = 0
+        for chunk in reversed(self._buffer):
+            parts.append(chunk)
+            have += chunk.size
+            if have >= n:
+                break
+        return np.concatenate(parts[::-1])[-n:]
 
     def _joined(self) -> NDArray:
         """The buffered audio as one array. Collapses the chunk list as a

@@ -257,6 +257,8 @@ class LineTracker:
         self._lost_window = max(
             _LOST_MIN_LINES, int(np.ceil(_LOST_MIN_S * fs / self._p))
         )
+        #: Span of those lines in seconds.
+        self.lost_window_s: float = self._lost_window * self._p / fs
         self._jump_tol = _JUMP_TOL_S * fs
         # (k, offset from the fit) of recent full-period peaks that qualify
         # as a jump; cleared when a line breaks the run.

@@ -250,7 +250,7 @@ _RX_WATCHDOG_TICK_MS: int = 2000
 #: window without stalling real user feedback indefinitely.
 _RX_POST_WATCHDOG_COOLDOWN_S: float = 10.0
 
-#: A sync-start image that a VIS header interrupts is kept (sent to the
+#: An image that a new VIS header interrupts is kept (sent to the
 #: gallery with its recording) once it has this many lines; fewer is
 #: treated as a false start and dropped.
 _TAKEOVER_KEEP_MIN_LINES: int = 8
@@ -2608,7 +2608,7 @@ class RxWorker(QObject):
             # next VIS starts with a fresh deadline.
             self._reset_watchdog_state()
         elif isinstance(event, ImageInterrupted):
-            # A VIS header ended a sync-start image. Keep it like a watchdog
+            # A new VIS header ended the current image. Keep it like a watchdog
             # trip would, unless it is only a few lines (a false start); the
             # new image's ImageStarted follows and resets the state.
             if self._last_progress_lines >= _TAKEOVER_KEEP_MIN_LINES:
