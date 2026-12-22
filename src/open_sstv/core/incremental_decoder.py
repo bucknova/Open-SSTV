@@ -334,12 +334,12 @@ class IncrementalDecoderBase:
 
     @property
     def signal_lost(self) -> bool:
-        """True while the recent lines show no consistent sync."""
+        """True if line sync is inconsistent across the most recent lines."""
         return self._tracker.signal_lost()
 
     @property
     def lost_window_s(self) -> float:
-        """Seconds of lines ``signal_lost`` judges, so how late it can be."""
+        """Duration in seconds of the line sync window used to detect signal loss."""
         return self._tracker.lost_window_s
 
     def get_image(self) -> Image.Image:

@@ -788,14 +788,14 @@ class ImageComplete:
 
 @dataclass(frozen=True, slots=True)
 class ImageInterrupted:
-    """Emitted when a new VIS header ends the current image early.
+    """Emitted when a new VIS header interrupts the current image.
 
-    Happens to a sync start, or to any image whose signal was lost.
+    A header can interrupt an image joined by sync start or any image
+    after signal loss. This event immediately precedes ``ImageStarted``
+    for the next image.
 
-    Comes just before the new image's ``ImageStarted``. ``audio`` is the
-    interrupted image's recording (``None`` if there was none), so the
-    caller can keep the partial image, as the RX watchdog does. The
-    image itself is the last ``ImageProgress`` the caller received.
+    The last ``ImageProgress`` contains the partial image. ``audio``
+    contains its recording, or ``None`` if no recording is available.
     """
 
     mode: Mode
@@ -858,10 +858,10 @@ class Decoder:
     With ``sync_start=True``, ``_try_sync_start`` checks the last
     ``_SYNC_WINDOW_S`` of idle audio every ``_SYNC_CHECK_INTERVAL_S``.
     Decoding starts at the first detected line. The RX watchdog ends
-    the image if too few lines arrive. If ``_watch_for_vis`` detects a
-    known VIS during a sync start, or during any image whose signal is
-    lost, ``ImageInterrupted`` ends the current image and the new
-    image's ``ImageStarted`` follows it, with no ``ImageComplete``.
+    the image if too few lines arrive. A recognised VIS header can
+    interrupt an image joined by sync start or any image after signal
+    loss. The decoder emits ``ImageInterrupted`` followed by
+    ``ImageStarted`` for the next image, without an ``ImageComplete``.
     """
 
     def __init__(
@@ -1087,13 +1087,13 @@ class Decoder:
         )
 
     def _watch_for_vis(self, arr: NDArray[np.float64]) -> list[DecoderEvent] | None:
-        """Switch to a known VIS header that arrives during an image.
+        """Check recent audio for a VIS header that can interrupt the current image.
 
-        Applies to a sync start, and to any image once its signal is lost.
-        Every ``_VIS_WATCH_INTERVAL_S``, search recent audio as in IDLE.
-        Return ``None`` to continue the current image, or return events for
-        the new image from that audio, led by ``ImageInterrupted`` for the
-        previous image.
+        Check every ``_VIS_WATCH_INTERVAL_S`` during a sync start or
+        after signal loss. ``arr`` contains the latest audio samples.
+
+        Return ``None`` to continue decoding the current image. Otherwise,
+        return ``ImageInterrupted`` followed by the events for the new image.
         """
         self._since_vis_watch += arr.size
         if self._from_sync_start:
@@ -1146,7 +1146,11 @@ class Decoder:
         return [interrupted, *started]
 
     def _lost_signal_window(self) -> NDArray[np.float64] | None:
-        """Return the audio to search for a VIS, or ``None`` while in sync."""
+        """Return buffered audio to search after signal loss, or ``None`` if unavailable.
+
+        The first search includes the interval before loss was detected.
+        The search excludes the current image's own VIS header.
+        """
         dec = self._incremental_dec
         if dec is None or not dec.signal_lost:
             self._was_lost = False
@@ -1487,7 +1491,7 @@ class Decoder:
         self._buffered = int(arr.size)
 
     def _tail(self, n: int) -> NDArray[np.float64]:
-        """The last ``n`` buffered samples, without joining the whole buffer."""
+        """Return up to ``n`` samples from the end of the audio buffer."""
         parts: list[np.ndarray] = []
         have = 0
         for chunk in reversed(self._buffer):

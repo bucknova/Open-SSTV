@@ -360,9 +360,10 @@ def test_demod_bandwidth_as_sharp_as_hilbert(mode_name: str) -> None:
 
 @pytest.mark.parametrize("mode_name", ["martin_m1", "scottie_s2", "robot_36", "pd_120"])
 def test_demod_bandwidth_keeps_soft_images_clean(mode_name: str) -> None:
-    """A smooth picture has no edges to gain from a wide cutoff, only noise
-    to lose. At 20 dB SNR the chosen one stays near the old demodulator;
-    a table tuned on sharp graphics alone lost 1 to 2 dB here."""
+    """Verify that a smooth gradient loses less than 0.6 dB at 20 dB SNR.
+
+    Compare the baseband and Hilbert demodulators for ``mode_name``.
+    """
     from PIL import Image
 
     from open_sstv.core import decoder as dec

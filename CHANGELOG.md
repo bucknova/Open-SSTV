@@ -63,8 +63,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fade. The callsign at the bottom often remains legible.
 - **Reception switches to the next image after signal loss.** Even with
   Weak-signal mode off, a new VIS header can interrupt an unfinished
-  image once the receiver detects loss of line sync. The partial image
-  is saved first.
+  image once the receiver detects loss of line sync. The gallery keeps
+  the partial image if it contains at least 8 lines.
 - **Final slant correction works on weak signals and in Robot 36.**
   The second pass rejects false sync pulses when refining line timing.
   This option remains off by default.

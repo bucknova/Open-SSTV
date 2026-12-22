@@ -1015,11 +1015,16 @@ def test_vis_takes_over_from_sync_start() -> None:
 
 @pytest.mark.parametrize(("lines", "gap_s"), [(200, 10.0), (200, 3.0), (120, 10.0)])
 def test_vis_takes_over_from_a_lost_image(lines: int, gap_s: float) -> None:
-    """An image whose signal stops must not hide the next one. Past three
-    quarters of the lines the decoder keeps filling rows with noise; before
-    that it stalls. Either way the next VIS starts its image, and
-    ``ImageInterrupted`` hands over the partial one. With the 3 s gap the
-    header has passed before the loss is noticed."""
+    """Verify that the next image decodes after the first transmission stops.
+
+    ``lines`` sets how many lines of the first image to transmit.
+    ``gap_s`` sets the delay in seconds before the next transmission.
+    The cases cover signal loss before and after the three-quarter mark,
+    including a 3 s gap where the next header arrives before loss detection.
+
+    Expect ``ImageInterrupted`` with the partial recording before the
+    second image starts.
+    """
     fs = 48_000
     spec = MODE_TABLE[Mode.MARTIN_M2]
     first = _to_float(encode(_colour_blocks(320, 256), Mode.MARTIN_M2, sample_rate=fs))
@@ -1041,8 +1046,7 @@ def test_vis_takes_over_from_a_lost_image(lines: int, gap_s: float) -> None:
 
 
 def test_lost_image_does_not_restart_from_its_own_vis() -> None:
-    """A header followed by noise is lost within the look-back window, which
-    then still holds that header. It must not start the image again."""
+    """Verify that the first VIS search after signal loss skips the original header."""
     fs = 48_000
     head = _to_float(encode(_colour_blocks(320, 256), Mode.MARTIN_M2, sample_rate=fs))
     sig = np.concatenate([head[: int(1.2 * fs)], np.zeros(15 * fs)])
