@@ -19,8 +19,8 @@
 # macOS Intel is intentionally excluded — GitHub's ``macos-13`` runner
 # pool has long queue times that stall releases, and Apple Silicon is
 # the dominant modern Mac target.  Intel users on macOS can still
-# install with ``pipx`` from the source archive (see README) until a Universal2 build is
-# wired up.
+# install with ``pipx`` from the source archive (see README) until a
+# Universal2 build is wired up.
 #
 # On tag pushes all of the above are also attached to a public GitHub Release.
 #
@@ -126,7 +126,7 @@ jobs:
             appimage_arch: aarch64
 
           - name: macOS Apple Silicon
-            runner: macos-14
+            runner: macos-15
             artifact: open-sstv-macos-arm64
 
     steps:
