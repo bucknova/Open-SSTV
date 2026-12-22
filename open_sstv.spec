@@ -285,7 +285,9 @@ if sys.platform == "darwin":
             "CFBundleVersion": __version__,
             "NSPrincipalClass": "NSApplication",
             "NSHighResolutionCapable": True,
-            "LSMinimumSystemVersion": "11.0",
+            # Set by the wheels pip picks on the build runner: numpy and
+            # scipy need macOS 14, Qt 6.11 needs 13.
+            "LSMinimumSystemVersion": "14.0",
             # Required for RX.  macOS gates *all* audio input behind TCC —
             # including virtual loopback devices like BlackHole that never
             # touch a real microphone.  Without this key macOS refuses to

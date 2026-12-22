@@ -430,7 +430,7 @@ As of v0.3.21 the macOS release ships as a real `.app` bundle (`Open-SSTV.app`),
 not a folder of files. Because it's ad-hoc signed (not yet Apple-notarized —
 planned), macOS Gatekeeper will refuse to launch it until you clear the
 quarantine flag that Safari/Chrome/Finder stamps on every downloaded file.
-You only need to do this once per download.
+You only need to do this once per download. The app needs macOS 14 or newer.
 
 ```bash
 cd ~/Downloads

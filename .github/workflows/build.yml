@@ -126,7 +126,7 @@ jobs:
             appimage_arch: aarch64
 
           - name: macOS Apple Silicon
-            runner: macos-15
+            runner: macos-latest
             artifact: open-sstv-macos-arm64
 
     steps:

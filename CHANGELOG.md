@@ -50,6 +50,8 @@ Fixes from a full review of the v0.6.19 code.
 - TCI: the decoder follows a change of audio rate during capture.
 - `open-sstv-decode` reports a damaged FLAC file instead of crashing.
 - The README's install command for Intel Macs works now.
+- The macOS app says it needs macOS 14 or newer. Earlier releases already
+  did, but claimed macOS 11.
 
 ---
 
