@@ -11,6 +11,7 @@ never abort a transmission.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from unittest.mock import patch
 
@@ -276,26 +277,63 @@ class TestRouteActiveStreamToSink:
             )
         assert ok is False
 
-    def test_multiple_new_ids_picks_lowest_deterministically(self) -> None:
+    def test_own_process_id_wins_over_other_new_streams(self) -> None:
+        """Another app starting a stream at the same moment isn't moved."""
+        calls: list[list[str]] = []
+        listing = json.dumps([
+            {"index": 7, "properties": {"application.process.id": "1"}},
+            {"index": 50, "properties": {"application.process.id": str(os.getpid())}},
+            {"index": 60},
+        ])
+
+        def fake_run(args, **_kw):
+            calls.append(args)
+            return _completed(listing) if "sink-inputs" in args else _completed()
+
+        with (
+            _patch_pipewire_active(True),
+            patch("open_sstv.audio.pipewire_route.subprocess.run", side_effect=fake_run),
+        ):
+            assert pw.route_active_stream_to_sink(self._TARGET, before_ids=set())
+        move_call = next(c for c in calls if "move-sink-input" in c)
+        assert move_call == ["pactl", "move-sink-input", "50", "175"]
+
+    def test_ambiguous_new_streams_wait_for_a_single_one(self) -> None:
+        """No process id to go by: wait until only one new stream is left."""
+        listings = [[1, 7, 50], [1, 7, 50], [1, 50]]
         calls: list[list[str]] = []
 
         def fake_run(args, **_kw):
             calls.append(args)
             if "sink-inputs" in args:
-                return _completed(_sink_inputs_json([1, 2, 50, 7]))
+                return _completed(_sink_inputs_json(listings.pop(0)))
             return _completed()
 
         with (
             _patch_pipewire_active(True),
             patch("open_sstv.audio.pipewire_route.subprocess.run", side_effect=fake_run),
         ):
-            ok = pw.route_active_stream_to_sink(self._TARGET, before_ids={1, 2})
+            assert pw.route_active_stream_to_sink(
+                self._TARGET, before_ids={1}, poll_interval_s=0.001
+            )
+        assert calls[-1] == ["pactl", "move-sink-input", "50", "175"]
 
-        assert ok is True
-        move_call = next(c for c in calls if "move-sink-input" in c)
-        # New ids are {50, 7} -- lowest (7) wins, deterministic regardless
-        # of dict/set iteration order.
-        assert move_call == ["pactl", "move-sink-input", "7", "175"]
+    def test_still_ambiguous_at_timeout_moves_nothing(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(args, **_kw):
+            calls.append(args)
+            return _completed(_sink_inputs_json([7, 50]))
+
+        with (
+            _patch_pipewire_active(True),
+            patch("open_sstv.audio.pipewire_route.subprocess.run", side_effect=fake_run),
+        ):
+            ok = pw.route_active_stream_to_sink(
+                self._TARGET, before_ids=set(), timeout_s=0.05, poll_interval_s=0.01
+            )
+        assert ok is False
+        assert not any("move-sink-input" in c for c in calls)
 
     def test_inactive_pipewire_returns_false_immediately(self) -> None:
         with (

@@ -196,6 +196,10 @@ class AppConfig:
     rig_serial_protocol: str = "PTT Only (DTR/RTS)"
     rig_civ_address: int = 0x94
     rig_ptt_line: str = "DTR"
+    #: Kenwood / Elecraft protocol only: hold RTS high while connected, for
+    #: radios with hardware flow control (TS-2000).  Off by default because
+    #: RTS keys the transmitter on many single-cable interfaces.
+    rig_kenwood_rts_high: bool = False
     #: Band-plan tuning mode policy: "none" / "voice" / "data" — see
     #: ``_VALID_TUNE_MODE_POLICIES`` and ``radio.band_plan.resolve_tune_mode``.
     rig_tune_mode_policy: str = "voice"

@@ -109,11 +109,11 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history. &nbsp;|&nbsp;
   to TX. The source image is gently shrunk to fit below the strip so user content
   is never overwritten; output dimensions match the SSTV mode exactly.
   Configurable background and text colours; off by default.
-- **Per-transmission TX watchdog** -- two-stage timer bounds PTT exposure on a
-  stuck encoder or hung audio driver. Stage 1 (encode) is a fixed 30 s budget;
-  stage 2 (playback) is computed from the actual encoded sample count plus PTT
+- **Per-transmission TX watchdog** -- bounds PTT exposure on a hung audio
+  driver. The budget is computed from the actual encoded sample count plus PTT
   delay with a 20 % margin and a 30 s floor, so a stuck Robot 36 aborts in under
-  a minute while Pasokon P7 still gets its ~500 s.
+  a minute while Pasokon P7 still gets its ~500 s. Encoding needs no timer: it
+  finishes before the radio is keyed.
 - **Rig-swap lockout** -- rig connect/disconnect controls are disabled for the full
   duration of a transmission so a mid-TX backend change cannot corrupt PTT state.
 - **TX progress bar** with elapsed/total time (at the active sample rate) and percentage.
@@ -462,7 +462,8 @@ If you're on an Intel Mac, install from source instead:
 
 ```bash
 python3 -m pip install --user pipx
-pipx install open-sstv          # or: pipx install "open-sstv[flac]"
+pipx install "https://github.com/bucknova/Open-SSTV/archive/refs/heads/main.zip"
+pipx inject open-sstv soundfile   # optional: FLAC support
 open-sstv
 ```
 
@@ -520,8 +521,8 @@ pip install -e ".[dev]"
 
 On Linux, `pip` can't provide PortAudio. The `sounddevice` package ships
 it inside its macOS and Windows wheels, but not in its Linux one. Install
-it from your distribution before running, and the same applies to
-`pipx install open-sstv`:
+it from your distribution before running, and the same applies to a
+`pipx` install:
 
 - **Debian/Ubuntu:** `sudo apt install libportaudio2`
 - **Fedora:** `sudo dnf install portaudio`

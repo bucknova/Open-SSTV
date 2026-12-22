@@ -1184,3 +1184,68 @@ class TestStationImagePathResolution:
 
         result = _resolve_station_image_path("alias.png", assets)
         assert result == target.resolve()
+
+
+# ---------------------------------------------------------------------------
+# rotation_deg / weight / italic: loaded and saved, but never drawn before
+# ---------------------------------------------------------------------------
+
+
+def _ink_box(img: PIL.Image.Image) -> tuple[int, int, int, int]:
+    box = img.convert("L").point(lambda v: 255 if v > 60 else 0).getbbox()
+    assert box is not None
+    return box
+
+
+def _text(**kw: object) -> PIL.Image.Image:
+    kw = {"font_family": "Orbitron", "font_size_pct": 15.0, "anchor": "C", **kw}
+    return _render(Template(name="t", layers=[
+        TextLayer(id="t", text_raw="HILL", **kw),  # type: ignore[arg-type]
+    ]))
+
+
+class TestTextStyleAndRotation:
+    def test_rect_rotates_about_its_centre(self) -> None:
+        def box(deg: float) -> tuple[int, int, int, int]:
+            return _ink_box(_render(Template(name="t", layers=[
+                RectLayer(
+                    id="r", anchor="C", width_pct=50, height_pct=10,
+                    fill=(255, 255, 255, 255), rotation_deg=deg,
+                ),
+            ])))
+
+        x0, y0, x1, y1 = box(0)
+        rx0, ry0, rx1, ry1 = box(90)
+        assert (rx1 - rx0, ry1 - ry0) == pytest.approx((y1 - y0, x1 - x0), abs=2)
+        assert (rx0 + rx1, ry0 + ry1) == pytest.approx((x0 + x1, y0 + y1), abs=3)
+        assert box(360) == (x0, y0, x1, y1)
+
+    def test_positive_rotation_is_clockwise(self) -> None:
+        img = _render(Template(name="t", layers=[
+            RectLayer(
+                id="r", anchor="C", width_pct=60, height_pct=5,
+                fill=(255, 255, 255, 255), rotation_deg=30,
+            ),
+        ])).convert("L")
+        # The right-hand end swings down.
+        assert img.getpixel((160 + 69, 128 + 40)) > 200
+        assert img.getpixel((160 + 69, 128 - 40)) == 0
+
+    def test_bold_draws_heavier(self) -> None:
+        def ink(img: PIL.Image.Image) -> int:
+            return sum(img.convert("L").tobytes())
+
+        assert ink(_text(weight="bold")) > ink(_text()) * 1.1
+
+    def test_italic_leans_right_and_stays_centred(self) -> None:
+        plain, italic = _text(), _text(italic=True)
+        px0, _, px1, _ = _ink_box(plain)
+        ix0, iy0, ix1, iy1 = _ink_box(italic)
+        assert ix1 - ix0 > px1 - px0
+        assert abs((ix0 + ix1) - (px0 + px1)) <= 8
+
+        def left_edge(y: int) -> int:
+            row = [italic.convert("L").getpixel((x, y)) for x in range(italic.width)]
+            return next(x for x, v in enumerate(row) if v > 60)
+
+        assert left_edge(iy0 + 2) > left_edge(iy1 - 3)

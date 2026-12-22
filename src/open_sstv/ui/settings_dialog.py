@@ -13,6 +13,7 @@ after the dialog is accepted.
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import logging
 import subprocess
 import threading
@@ -58,6 +59,7 @@ from open_sstv.audio.pipewire_route import list_pipewire_sinks
 from open_sstv.config.schema import VALID_BAUD_RATES, AppConfig
 from open_sstv.core.banner import apply_tx_banner, scaled_banner_params
 from open_sstv.core.modes import Mode
+from open_sstv.image_io import upright
 from open_sstv.radio.band_plan import DATA_MODE_BY_PROTOCOL
 from open_sstv.radio.base import RigConnectionMode
 from open_sstv.radio.exceptions import RigError
@@ -576,7 +578,9 @@ class SettingsDialog(QDialog):
 
         self._remote_lan = QCheckBox("Allow access from other devices on my network")
         # host "0.0.0.0" = bound to the LAN; anything else = loopback only.
-        self._remote_lan.setChecked(self._config.remote_host == "0.0.0.0")
+        # Any other non-loopback address is a hand-set LAN bind (TOML only):
+        # it counts as LAN access, and saving keeps it (``_remote_bind_host``).
+        self._remote_lan.setChecked(not _is_loopback_host(self._config.remote_host))
         form.addRow(self._remote_lan)
 
         # v0.6.14 audit S-L1: names other than an IP, localhost or this
@@ -798,6 +802,19 @@ class SettingsDialog(QDialog):
             _log.debug("remote QR render failed: %s", exc)
             return None
 
+    def _remote_bind_host(self) -> str:
+        """The ``remote_host`` to save for the current LAN checkbox.
+
+        A bind address set by hand in the config file (one LAN address, or
+        ``::1``) has no widget, so keep it while the checkbox still agrees
+        with it.  Saving used to replace it with a default.
+        """
+        lan = self._remote_lan.isChecked()
+        saved = self._config.remote_host
+        if saved.strip() and lan != _is_loopback_host(saved):
+            return saved
+        return "0.0.0.0" if lan else "127.0.0.1"
+
     @Slot()
     def _update_remote_url(self) -> None:
         """Refresh the browse-URL hint and QR from the Remote-tab widgets."""
@@ -811,7 +828,9 @@ class SettingsDialog(QDialog):
             self._remote_qr.clear()
             self._remote_qr.setText("")
             return
-        host = self._detect_lan_ip() if self._remote_lan.isChecked() else "127.0.0.1"
+        host = self._remote_bind_host()
+        if host == "0.0.0.0":
+            host = self._detect_lan_ip()
         port = self._remote_port.value()
         token = self._remote_token.text().strip()
         # v0.6.14 audit S-M2: a blank token is the recommended (random)
@@ -821,7 +840,7 @@ class SettingsDialog(QDialog):
         binding_unchanged = (
             self._config.remote_enabled
             and port == self._config.remote_port
-            and (self._config.remote_host == "0.0.0.0") == self._remote_lan.isChecked()
+            and self._config.remote_host == self._remote_bind_host()
             and not token_is_strong(self._config.remote_token)
         )
         if not token and self._remote_live_token and binding_unchanged:
@@ -1269,6 +1288,17 @@ class SettingsDialog(QDialog):
             self._ptt_line_combo.setCurrentIndex(idx)
         serial_form.addRow(self._ptt_line_row_label, self._ptt_line_combo)
 
+        # Hardware flow control (Kenwood only)
+        self._kenwood_rts_check = QCheckBox("Hold RTS high (hardware flow control)")
+        self._kenwood_rts_check.setChecked(self._config.rig_kenwood_rts_high)
+        self._kenwood_rts_check.setToolTip(
+            "Turn this on if a Kenwood radio such as the TS-2000 never answers:\n"
+            "it sends nothing while RTS is low.\n"
+            "Leave it off if your interface uses RTS for PTT, because it would\n"
+            "key the radio the whole time you are connected."
+        )
+        serial_form.addRow("", self._kenwood_rts_check)
+
         # SSTV mode policy — mirrors WSJT-X's rig "Mode" setting (None / USB /
         # Data-Pkt) so the Band Plan button can select a data-mode variant
         # (e.g. Yaesu DATA-U/DATA-L) instead of always forcing plain USB/LSB.
@@ -1634,6 +1664,7 @@ class SettingsDialog(QDialog):
         self._civ_preset_combo.setVisible(is_icom)
         self._ptt_line_row_label.setVisible(is_ptt_only)
         self._ptt_line_combo.setVisible(is_ptt_only)
+        self._kenwood_rts_check.setVisible(proto.startswith("Kenwood"))
         # Auto-suggest the typical baud rate for this protocol, but only on
         # user-initiated changes (not during initial dialog construction).
         if getattr(self, "_protocol_init_done", False):
@@ -1777,6 +1808,7 @@ class SettingsDialog(QDialog):
 
         civ = self._civ_address_spin.value()
         ptt_line = self._ptt_line_combo.currentData() or "DTR"
+        kenwood_rts_high = self._kenwood_rts_check.isChecked()
 
         def _work() -> tuple[int, str]:
             rig = create_serial_rig(
@@ -1785,6 +1817,7 @@ class SettingsDialog(QDialog):
                 baud_rate=baud if baud else 9600,
                 ci_v_address=civ,
                 ptt_line=ptt_line,
+                kenwood_rts_high=kenwood_rts_high,
             )
             rig.open()
             try:
@@ -2382,7 +2415,7 @@ class SettingsDialog(QDialog):
             if not path:
                 return
             try:
-                source = _PILImage.open(path).convert("RGB")
+                source = upright(_PILImage.open(path)).convert("RGB")
             except (OSError, UnidentifiedImageError, _PILImage.DecompressionBombError) as exc:
                 QMessageBox.warning(
                     self,
@@ -2569,6 +2602,7 @@ class SettingsDialog(QDialog):
             rig_serial_protocol=self._serial_protocol_combo.currentText(),
             rig_civ_address=self._civ_address_spin.value(),
             rig_ptt_line=self._ptt_line_combo.currentData() or "DTR",
+            rig_kenwood_rts_high=self._kenwood_rts_check.isChecked(),
             rig_tune_mode_policy=self._tune_mode_policy_for(conn_mode),
             audio_input_gain=self._input_gain_slider.value() / 100.0,
             audio_output_gain=self._output_gain_slider.value() / 100.0,
@@ -2619,9 +2653,9 @@ class SettingsDialog(QDialog):
             # v0.6 (Phase 2b): remote web access.  These MUST be carried
             # through or a settings save resets them to defaults (the
             # TOML-only-phase bug).  The LAN checkbox maps to the bind
-            # address; anything but "0.0.0.0" is loopback-only.
+            # address; see ``_remote_bind_host`` for hand-set ones.
             remote_enabled=self._remote_enabled.isChecked(),
-            remote_host="0.0.0.0" if self._remote_lan.isChecked() else "127.0.0.1",
+            remote_host=self._remote_bind_host(),
             remote_port=self._remote_port.value(),
             remote_token=self._remote_token.text().strip(),
             remote_extra_hosts=[
@@ -2641,6 +2675,17 @@ class SettingsDialog(QDialog):
 _ports_cache: list = []
 _ports_cache_time: float = 0.0
 _PORTS_CACHE_TTL_S: float = 5.0
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True if binding *host* keeps the remote server on this computer."""
+    host = host.strip()
+    if host.lower() in ("", "localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _list_serial_ports() -> list:

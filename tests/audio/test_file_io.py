@@ -142,7 +142,7 @@ def test_load_wav_float32_via_scipy(tmp_path: Path) -> None:
     loaded, fs = load_audio_file(wav_path)
 
     assert fs == 44_100
-    assert loaded.dtype == np.float64
+    assert loaded.dtype == np.float32
     np.testing.assert_allclose(loaded, [0.0, 0.5, -0.75], atol=1e-7)
 
 
@@ -190,7 +190,7 @@ def test_load_flac_without_soundfile_raises_import_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When soundfile isn't importable, the loader raises ImportError
-    with a clear ``pip install`` hint pointing at the [flac] extra."""
+    with a clear ``pip install`` hint."""
     flac_path = tmp_path / "test.flac"
     flac_path.write_bytes(b"fake flac")  # contents don't matter; we mock import
 
@@ -208,5 +208,19 @@ def test_load_flac_without_soundfile_raises_import_error(
     import sys
     monkeypatch.setitem(sys.modules, "soundfile", None)  # type: ignore[arg-type]
 
-    with pytest.raises(ImportError, match='open-sstv\\[flac\\]'):
+    with pytest.raises(ImportError, match="pip install soundfile"):
         load_audio_file(flac_path)
+
+    # A download has no pip: don't suggest it there.
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    with pytest.raises(ImportError, match="missing from this build"):
+        load_audio_file(flac_path)
+
+
+def test_load_corrupt_flac_raises_value_error(tmp_path: Path) -> None:
+    """soundfile's own error type used to escape as a traceback."""
+    pytest.importorskip("soundfile")
+    bad = tmp_path / "bad.flac"
+    bad.write_bytes(b"this is not a flac file")
+    with pytest.raises(ValueError, match="could not read FLAC"):
+        load_audio_file(bad)

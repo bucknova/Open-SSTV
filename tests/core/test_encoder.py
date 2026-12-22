@@ -250,3 +250,18 @@ def test_scottie_line_matches_spec_layout(mode: Mode, pixel_ms: float, line_ms: 
     # math.fsum: plain sum() over ~250k floats drifts ~1e-6 on Python 3.11
     # (3.12+ sums with compensation), which failed CI on 3.11 only.
     assert math.fsum(d for _f, d in tuples) == pytest.approx(line_ms * cls.HEIGHT, abs=1e-6)
+
+
+def test_encode_applies_exif_orientation(tmp_path) -> None:
+    """A portrait phone photo used to go out sideways from the CLI."""
+    photo = Image.new("RGB", (320, 240), "black")
+    photo.paste("white", (0, 0, 160, 240))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    tagged, plain = tmp_path / "tagged.jpg", tmp_path / "plain.png"
+    photo.save(tagged, exif=exif, quality=100, subsampling=0)
+    photo.rotate(-90, expand=True).save(plain)
+    a = encode(tagged, Mode.ROBOT_36, sample_rate=11_025)
+    b = encode(plain, Mode.ROBOT_36, sample_rate=11_025)
+    assert a.size == b.size
+    assert np.corrcoef(a[: 11_025 * 5], b[: 11_025 * 5])[0, 1] > 0.99

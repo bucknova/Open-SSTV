@@ -92,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if not args.image.exists():
-        print(f"sstv-app-encode: input not found: {args.image}", file=sys.stderr)
+        print(f"open-sstv-encode: input not found: {args.image}", file=sys.stderr)
         return 1
 
     try:

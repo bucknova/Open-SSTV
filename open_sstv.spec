@@ -53,6 +53,9 @@ hidden_imports = [
     # segno renders the remote-access pairing QR (lazy import); list it so
     # the pure-Python package is collected into the binary.
     "segno",
+    # FLAC (lazy import, from the ``flac`` extra).  The hooks-contrib hook
+    # copies the libsndfile that ships in the wheel.
+    "soundfile",
 ]
 
 # platformdirs selects an OS-specific backend at runtime via __import__.

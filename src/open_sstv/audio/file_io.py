@@ -3,7 +3,7 @@
 
 Thin helper used by both the CLI (``open-sstv-decode``) and the GUI's
 File → Decode Audio File… action to load a WAV or FLAC file into a
-mono ``float64`` array plus its sample rate.
+mono ``float32`` array plus its sample rate.
 
 WAV is handled via stdlib ``wave`` for 8/16/24/32-bit integer PCM, with
 ``scipy.io.wavfile`` (scipy is already a core dependency) as the fallback
@@ -20,6 +20,7 @@ from here.
 from __future__ import annotations
 
 import logging
+import sys
 import wave
 from pathlib import Path
 
@@ -31,8 +32,22 @@ from open_sstv.core.dsp_utils import to_mono_float32
 _log = logging.getLogger(__name__)
 
 
-def load_audio_file(path: Path) -> tuple[NDArray[np.float64], int]:
-    """Load a ``.wav`` or ``.flac`` file as a mono ``float64`` buffer + sample rate.
+def flac_missing_text() -> str:
+    """What to tell the user when ``soundfile`` can't be imported."""
+    if getattr(sys, "frozen", False):
+        # A download can't be fixed with pip.
+        return (
+            "FLAC support is missing from this build. Use WAV instead, and "
+            "please report it at https://github.com/bucknova/Open-SSTV/issues"
+        )
+    return (
+        "FLAC needs the 'soundfile' package.\n"
+        "Install it in the same environment with:  pip install soundfile"
+    )
+
+
+def load_audio_file(path: Path) -> tuple[NDArray[np.float32], int]:
+    """Load a ``.wav`` or ``.flac`` file as a mono ``float32`` buffer + sample rate.
 
     Parameters
     ----------
@@ -43,9 +58,10 @@ def load_audio_file(path: Path) -> tuple[NDArray[np.float64], int]:
 
     Returns
     -------
-    ``(samples, sample_rate)`` — samples are float64 with the same
-    amplitude scale as the source (int16 → ±1.0 etc., via
-    ``to_mono_float32`` then promoted).
+    ``(samples, sample_rate)`` — samples are float32 with the same
+    amplitude scale as the source (int16 → ±1.0 etc.).  A long recording
+    is held whole, so float32 rather than float64 halves its memory; the
+    decoder promotes the part it is working on.
 
     Raises
     ------
@@ -75,7 +91,7 @@ def load_audio_file(path: Path) -> tuple[NDArray[np.float64], int]:
     raise ValueError(msg)
 
 
-def _load_wav(path: Path) -> tuple[NDArray[np.float64], int]:
+def _load_wav(path: Path) -> tuple[NDArray[np.float32], int]:
     """Load a WAV: stdlib ``wave`` first, ``scipy.io.wavfile`` fallback.
 
     v0.6.14 audit D-M2: the stdlib-only loader rejected 24-bit PCM and
@@ -95,7 +111,7 @@ def _load_wav(path: Path) -> tuple[NDArray[np.float64], int]:
         return _load_wav_scipy(path)
 
 
-def _load_wav_scipy(path: Path) -> tuple[NDArray[np.float64], int]:
+def _load_wav_scipy(path: Path) -> tuple[NDArray[np.float32], int]:
     """Float / EXTENSIBLE WAVs via ``scipy.io.wavfile``."""
     from scipy.io import wavfile  # noqa: PLC0415 — only needed for exotic WAVs
 
@@ -110,18 +126,18 @@ def _load_wav_scipy(path: Path) -> tuple[NDArray[np.float64], int]:
         raise ValueError(msg)
     samples = np.asarray(samples)
     if samples.dtype.kind == "f":
-        # Float WAVs are nominally ±1.0; float64 keeps full precision.
-        mono = samples.astype(np.float64)
+        # Float WAVs are nominally ±1.0.
+        mono = samples.astype(np.float32)
         if mono.ndim == 2:
             mono = mono.mean(axis=1)
         if mono.ndim != 1:
             msg = f"unsupported WAV layout: shape {samples.shape}"
             raise ValueError(msg)
         return mono, int(fs)
-    return to_mono_float32(samples).astype(np.float64), int(fs)
+    return to_mono_float32(samples), int(fs)
 
 
-def _load_wav_stdlib(path: Path) -> tuple[NDArray[np.float64], int]:
+def _load_wav_stdlib(path: Path) -> tuple[NDArray[np.float32], int]:
     """Integer-PCM WAV via stdlib ``wave``.
 
     H-4: open via pathlib so non-ASCII characters in *path* on Windows
@@ -186,32 +202,33 @@ def _load_wav_stdlib(path: Path) -> tuple[NDArray[np.float64], int]:
             samples = samples[:whole]
         samples = samples.reshape(-1, n_channels)
 
-    mono = to_mono_float32(samples).astype(np.float64)
-    return mono, fs
+    return to_mono_float32(samples), fs
 
 
-def _load_flac(path: Path) -> tuple[NDArray[np.float64], int]:
+def _load_flac(path: Path) -> tuple[NDArray[np.float32], int]:
     """Load a FLAC via soundfile (optional ``[flac]`` extra)."""
     try:
         import soundfile as sf  # noqa: PLC0415 — lazy optional dep
     except ImportError as exc:
-        raise ImportError(
-            "FLAC decoding requires the 'soundfile' package.\n"
-            'Install with:  pip install "open-sstv[flac]"'
-        ) from exc
+        raise ImportError(flac_missing_text()) from exc
 
-    # ``sf.read`` returns float64 in [-1.0, 1.0] for PCM_16 / PCM_24 /
+    # ``sf.read`` returns floats in [-1.0, 1.0] for PCM_16 / PCM_24 /
     # PCM_32 and FLOAT subtypes alike, plus the file's native sample
     # rate.  Stereo arrays have shape (n_frames, n_channels); mono is
     # shape (n_frames,).
-    samples, fs = sf.read(str(path), dtype="float64", always_2d=False)
+    try:
+        samples, fs = sf.read(str(path), dtype="float32", always_2d=False)
+    except sf.LibsndfileError as exc:
+        # A RuntimeError subclass; callers only expect ValueError / OSError.
+        msg = f"could not read FLAC {path.name}: {exc}"
+        raise ValueError(msg) from exc
 
     if samples.ndim == 2 and samples.shape[1] > 1:
         # Downmix to mono via channel average — matches the WAV path's
         # ``to_mono_float32`` behaviour.
         samples = samples.mean(axis=1)
 
-    return np.asarray(samples, dtype=np.float64), int(fs)
+    return np.asarray(samples, dtype=np.float32), int(fs)
 
 
-__all__ = ["load_audio_file"]
+__all__ = ["flac_missing_text", "load_audio_file"]
