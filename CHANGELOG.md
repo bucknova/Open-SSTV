@@ -9,6 +9,17 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Tidier main window.** Transmit and Start Capture now stand out as each
+  side's main button, and Stop turns red while you're transmitting. The
+  image and mode controls sit together above the preview, Decode Audio
+  shares a row with the other receive buttons, and the QSO fields line up
+  in two rows. Test Tone, which keys the transmitter, has moved away from
+  Connect Rig.
+- **The main window fits smaller screens.** Its minimum height is about
+  100 pixels lower, and it no longer grows when a transmission starts.
+
 ---
 
 ## [0.6.19] — 2026-11-02

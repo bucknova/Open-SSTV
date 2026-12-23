@@ -47,41 +47,13 @@ class RadioPanel(QWidget):
         self._connecting = False
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 2, 6, 2)
+        layout.setContentsMargins(9, 6, 9, 2)
 
         # Connection button
         self._connect_btn = QPushButton("Connect Rig")
         self._connect_btn.setFixedWidth(130)
         self._connect_btn.clicked.connect(self._on_connect_clicked)
         layout.addWidget(self._connect_btn)
-
-        # Test Tone button — disabled only while a TX is already in flight.
-        # Deliberately independent of rig-connection state: PTT keying goes
-        # through whatever backend is configured, including the no-op
-        # ManualRig for VOX/manual-PTT operators who never click "Connect
-        # Rig" at all — they still need a way to key up and calibrate ALC.
-        self._test_tone_btn = QPushButton("Test Tone")
-        self._test_tone_btn.setToolTip(
-            "Transmit a 700 Hz + 1900 Hz two-tone signal for 5 s.\n"
-            "Adjust mic/RF gain so ALC just barely lights on peaks."
-        )
-        # Starts enabled — see _update_test_tone_btn: only an in-flight TX
-        # disables it, and none is in flight at construction time.
-        self._test_tone_btn.clicked.connect(self.test_tone_requested.emit)
-        layout.addWidget(self._test_tone_btn)
-
-        # Band Plan button — popup menu of SSTV calling frequencies.
-        # Disabled when no rig is connected or TX is active.
-        self._band_btn = QToolButton()
-        self._band_btn.setText("Band Plan")
-        self._band_btn.setToolTip(
-            "Tune the rig to a standard SSTV calling frequency.\n"
-            "Requires a connected rig (rigctld, serial, or TCI)."
-        )
-        self._band_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._band_btn.setEnabled(False)
-        self._band_btn.setMenu(self._build_band_menu())
-        layout.addWidget(self._band_btn)
 
         # Status indicator
         self._status_label = QLabel("Disconnected")
@@ -99,6 +71,19 @@ class RadioPanel(QWidget):
         self._freq_label.setMinimumWidth(140)
         self._freq_label.setStyleSheet("font-family: monospace; font-size: 14px;")
         layout.addWidget(self._freq_label)
+
+        # Band Plan button — popup menu of SSTV calling frequencies.
+        # Disabled when no rig is connected or TX is active.
+        self._band_btn = QToolButton()
+        self._band_btn.setText("Band Plan")
+        self._band_btn.setToolTip(
+            "Tune the rig to a standard SSTV calling frequency.\n"
+            "Requires a connected rig (rigctld, serial, or TCI)."
+        )
+        self._band_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._band_btn.setEnabled(False)
+        self._band_btn.setMenu(self._build_band_menu())
+        layout.addWidget(self._band_btn)
 
         self._add_separator(layout)
 
@@ -127,12 +112,30 @@ class RadioPanel(QWidget):
 
         layout.addStretch()
 
+        # Test Tone button — keys the transmitter, so it sits well away from
+        # Connect.  Disabled only while a TX is already in flight.
+        # Deliberately independent of rig-connection state: PTT keying goes
+        # through whatever backend is configured, including the no-op
+        # ManualRig for VOX/manual-PTT operators who never click "Connect
+        # Rig" at all — they still need a way to key up and calibrate ALC.
+        self._test_tone_btn = QPushButton("Test Tone")
+        self._test_tone_btn.setToolTip(
+            "Transmit a 700 Hz + 1900 Hz two-tone signal for 5 s.\n"
+            "Adjust mic/RF gain so ALC just barely lights on peaks."
+        )
+        # Starts enabled — see _update_test_tone_btn: only an in-flight TX
+        # disables it, and none is in flight at construction time.
+        self._test_tone_btn.clicked.connect(self.test_tone_requested.emit)
+        layout.addWidget(self._test_tone_btn)
+
         # Callsign (right-aligned)
         self._callsign_label = QLabel("")
         self._callsign_label.setStyleSheet(
             "font-weight: bold; font-size: 14px;"
         )
-        self._callsign_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self._callsign_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
         layout.addWidget(self._callsign_label)
 
     def _build_band_menu(self) -> QMenu:

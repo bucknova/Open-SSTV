@@ -61,6 +61,7 @@ from open_sstv.templates.context import (
 )
 from open_sstv.templates.model import QSOState, Template
 from open_sstv.templates.renderer import render_template
+from open_sstv.ui.button_styles import style_primary, style_stop
 from open_sstv.ui.image_editor import ImageEditorDialog
 from open_sstv.ui.qso_state_widget import QSOStateWidget
 from open_sstv.ui.template_editor import TemplateEditor, ask_overwrite_template
@@ -79,6 +80,9 @@ if TYPE_CHECKING:
 _IMAGE_FILE_FILTER = (
     "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp);;All files (*)"
 )
+
+#: Transmit and Stop are taller than ordinary buttons: easy to hit in a hurry.
+_ACTION_HEIGHT: int = 32
 
 
 class TxPanel(QWidget):
@@ -128,9 +132,46 @@ class TxPanel(QWidget):
 
         layout = QVBoxLayout(self)
 
+        # --- Source row: which picture, and which mode it is sent in ---
+        source_row = QHBoxLayout()
+        self._load_btn = QPushButton("Load Image\u2026")
+        self._load_btn.clicked.connect(self._on_load_clicked)
+        source_row.addWidget(self._load_btn)
+
+        self._edit_btn = QPushButton("Edit Image\u2026")
+        self._edit_btn.setEnabled(False)
+        self._edit_btn.clicked.connect(self._on_edit_clicked)
+        source_row.addWidget(self._edit_btn)
+
+        source_row.addSpacing(12)
+        source_row.addWidget(QLabel("Mode:"))
+        self._mode_combo = QComboBox()
+        self._mode_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        for mode in Mode:
+            spec = MODE_TABLE[mode]
+            label = (
+                f"{mode.value}  "
+                f"({spec.width}\u00d7{spec.display_height}, "
+                f"{spec.total_duration_s:.0f}s)"
+            )
+            self._mode_combo.addItem(label, mode)
+        if default_mode:
+            for i in range(self._mode_combo.count()):
+                item = self._mode_combo.itemData(i)
+                if item is not None:
+                    item_value = item if isinstance(item, str) else item.value
+                    if item_value == default_mode:
+                        self._mode_combo.setCurrentIndex(i)
+                        break
+        self._mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        source_row.addWidget(self._mode_combo, stretch=1)
+        layout.addLayout(source_row)
+
         # --- Image preview ---
         self._preview = QLabel("No image loaded")
-        self._preview.setMinimumSize(320, 240)
+        self._preview.setMinimumSize(240, 180)
         self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._preview.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
@@ -177,96 +218,52 @@ class TxPanel(QWidget):
         self._qso_widget.udp_log_requested.connect(self.udp_log_requested)
         layout.addWidget(self._qso_widget)
 
-        # --- Mode picker ---
-        mode_row = QHBoxLayout()
-        mode_row.addWidget(QLabel("Mode:"))
-        self._mode_combo = QComboBox()
-        self._mode_combo.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        for mode in Mode:
-            spec = MODE_TABLE[mode]
-            label = (
-                f"{mode.value}  "
-                f"({spec.width}\u00d7{spec.display_height}, "
-                f"{spec.total_duration_s:.0f}s)"
-            )
-            self._mode_combo.addItem(label, mode)
-        if default_mode:
-            for i in range(self._mode_combo.count()):
-                item = self._mode_combo.itemData(i)
-                if item is not None:
-                    item_value = item if isinstance(item, str) else item.value
-                    if item_value == default_mode:
-                        self._mode_combo.setCurrentIndex(i)
-                        break
-        self._mode_combo.currentIndexChanged.connect(self._on_mode_changed)
-        mode_row.addWidget(self._mode_combo, stretch=1)
-        layout.addLayout(mode_row)
-
-        # --- Buttons ---
-        load_row = QHBoxLayout()
-        self._load_btn = QPushButton("Load Image\u2026")
-        self._load_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        self._load_btn.clicked.connect(self._on_load_clicked)
-        load_row.addWidget(self._load_btn)
-
-        self._edit_btn = QPushButton("Edit Image\u2026")
-        self._edit_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        self._edit_btn.setEnabled(False)
-        self._edit_btn.clicked.connect(self._on_edit_clicked)
-        load_row.addWidget(self._edit_btn)
-        layout.addLayout(load_row)
-
-        button_row = QHBoxLayout()
+        # --- Actions: one row, Transmit first and widest ---
+        action_row = QHBoxLayout()
         self._transmit_btn = QPushButton("Transmit")
-        self._transmit_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
+        style_primary(self._transmit_btn)
+        self._transmit_btn.setMinimumHeight(_ACTION_HEIGHT)
         self._transmit_btn.setEnabled(False)
         self._transmit_btn.clicked.connect(self._on_transmit_clicked)
-        button_row.addWidget(self._transmit_btn)
+        action_row.addWidget(self._transmit_btn, stretch=2)
 
         self._stop_btn = QPushButton("Stop")
-        self._stop_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
+        style_stop(self._stop_btn)
+        self._stop_btn.setMinimumHeight(_ACTION_HEIGHT)
         self._stop_btn.setEnabled(False)
         self._stop_btn.clicked.connect(self.stop_requested.emit)
-        button_row.addWidget(self._stop_btn)
-        layout.addLayout(button_row)
+        action_row.addWidget(self._stop_btn, stretch=1)
 
-        # --- Export to Audio button (offline encode) ---
-        # Sits directly below the Transmit/Stop row.  Uses the same
-        # composite the Transmit button would emit — so whatever the
-        # user sees in the preview is what lands in the WAV.  Disabled
-        # while transmitting (mirrors Transmit's enable state) so a
-        # mid-TX click can't race the live encoder.
+        # Offline encode.  Uses the same composite the Transmit button would
+        # emit, so whatever the user sees in the preview is what lands in
+        # the WAV.  Disabled while transmitting so a mid-TX click can't race
+        # the live encoder.
+        action_row.addSpacing(12)
         self._export_btn = QPushButton("Export to Audio")
-        self._export_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
         self._export_btn.setEnabled(False)
         self._export_btn.clicked.connect(self._on_export_clicked)
-        layout.addWidget(self._export_btn)
+        action_row.addWidget(self._export_btn)
+        layout.addLayout(action_row)
 
-        # --- TX progress bar ---
+        # --- Status text, with TX progress beside it ---
+        # The bar keeps its space while hidden, so starting a transmission
+        # doesn't resize the panel (or the window) under the pointer.
+        status_row = QHBoxLayout()
+        self._status = QLabel("")
+        self._status.setWordWrap(True)
+        status_row.addWidget(self._status, stretch=1)
+
         self._progress_bar = QProgressBar()
         self._progress_bar.setRange(0, 100)
         self._progress_bar.setValue(0)
         self._progress_bar.setTextVisible(True)
         self._progress_bar.setFormat("%p% — %vs elapsed")
+        bar_policy = self._progress_bar.sizePolicy()
+        bar_policy.setRetainSizeWhenHidden(True)
+        self._progress_bar.setSizePolicy(bar_policy)
         self._progress_bar.setVisible(False)
-        layout.addWidget(self._progress_bar)
-
-        # --- Status line ---
-        self._status = QLabel("")
-        self._status.setWordWrap(True)
-        layout.addWidget(self._status)
+        status_row.addWidget(self._progress_bar, stretch=1)
+        layout.addLayout(status_row)
 
         # Load bundled test image so the panel is transmit-ready on startup.
         _default = Path(__file__).parent.parent / "assets" / "testimage.jpg"
@@ -792,24 +789,25 @@ class TxPanel(QWidget):
                 f"Image {iw}×{ih} matches {mode.value} target — "
                 "TX will encode at native resolution."
             )
-            bg, fg = "#e6f4ea", "#1b5e20"
         elif aspect_match:
             text = (
                 f"Image {iw}×{ih} · {mode.value} target {tw}×{th} — "
                 "aspect matches; LANCZOS resize on TX, no distortion."
             )
-            bg, fg = "#e6f4ea", "#1b5e20"
         else:
             text = (
                 f"Image {iw}×{ih} · {mode.value} target {tw}×{th} — "
                 "aspect mismatch; image will be stretched.  Consider "
                 "re-editing for the new mode."
             )
-            bg, fg = "#fff4e5", "#b26a00"
         self._tx_target_status.setText(text)
+        # Only a mismatch needs attention.  The tint is translucent and the
+        # text keeps the palette colour, so it reads in light and dark mode.
+        fits = aspect_match or (iw == tw and ih == th)
+        background = "transparent" if fits else "rgba(255, 160, 40, 70)"
         self._tx_target_status.setStyleSheet(
-            f"QLabel {{ padding: 4px 8px; border-radius: 3px; "
-            f"background: {bg}; color: {fg}; }}"
+            f"QLabel {{ padding: 2px 6px; border-radius: 3px; "
+            f"background: {background}; }}"
         )
 
 

@@ -201,7 +201,7 @@ When Open-SSTV launches, the main window is divided into three areas: a radio st
 
 The toolbar at the top of the window shows your rig connection status and live radio information.
 
-From left to right, the toolbar displays: a **Connect Rig / Disconnect** button, a **connection status indicator** ("Connected" in green, "Disconnected" in gray, or "Connection lost" in red), the **current frequency** displayed in MHz, kHz, or Hz (or "—" if no rig is connected), the **radio mode** (USB, LSB, FM, etc.), an **S-meter** bar (scaled from S0 to S9), and your **callsign** displayed prominently on the right side.
+From left to right, the toolbar displays: a **Connect Rig / Disconnect** button, a **connection status indicator** ("Connected" in green, "Disconnected" in gray, or "Connection lost" in red), the **current frequency** displayed in MHz, kHz, or Hz (or "—" if no rig is connected), a **Band Plan** menu that tunes the rig to a standard SSTV frequency, the **radio mode** (USB, LSB, FM, etc.), an **S-meter** bar (scaled from S0 to S9), a **Test Tone** button that transmits a 5-second two-tone signal for setting levels, and your **callsign** on the right side.
 
 When a rig is connected, the app polls the radio once per second and updates the frequency, mode, and signal strength displays automatically.
 
@@ -209,23 +209,23 @@ When a rig is connected, the app polls the radio once per second and updates the
 
 The left side of the window is dedicated to preparing and sending SSTV images.
 
-At the top is the **image preview area** (minimum 320x240 pixels), which shows either a placeholder message ("No image loaded") or the image you have loaded and edited.
+The top row chooses what you send: a **Load Image** button (opens a file picker supporting PNG, JPEG, BMP, GIF, TIFF, and WebP), an **Edit Image** button (opens the image editor for cropping, rotating, and adding text), and a **Mode dropdown** (showing the mode name, resolution, and approximate duration for each mode).
 
-Below the preview is the **QSO template bar** — a row of buttons for quickly overlaying callsign and exchange text onto your image. The default templates are CQ, Exchange, and 73. There is also a Clear Text button (to remove template overlays) and a gear icon to open the template editor.
+Below it is the **image preview area**, which shows either a placeholder message ("No image loaded") or the image you have loaded and edited, with a line underneath saying how well it fits the selected mode.
 
-Below the template bar are the controls: a **Mode dropdown** (showing the mode name, resolution, and approximate duration for each mode), a **Load Image** button (opens a file picker supporting PNG, JPEG, BMP, GIF, TIFF, and WebP), an **Edit Image** button (opens the image editor for cropping, rotating, and adding text), and the **Transmit** button which starts the transmission.
+Next come the **template gallery** and the **QSO fields**, described in [Section 8.4](#84-template-gallery--qso-state).
 
-During transmission, the Transmit button is replaced by a **Stop** button, and a **progress bar** appears showing the percentage complete along with elapsed and total time in seconds.
+At the bottom are the actions: **Transmit** starts the transmission, **Stop** ends it early (it turns red while you are transmitting), and **Export to Audio** saves the same signal as a WAV file.
 
-A **status label** at the bottom displays messages about image loading, template application, and any errors.
+During transmission, a **progress bar** appears at the bottom right showing the percentage complete along with elapsed and total time in seconds. The **status label** beside it displays messages about image loading, template application, and any errors.
 
 ### 6.3 Receive Panel (Right)
 
 The right side of the window handles SSTV reception.
 
-The layout mirrors the transmit side: an **image preview area** at the top that shows the image currently being decoded (or the most recently completed image), followed by control buttons and status information.
+One row of controls sits at the top: a **Start Capture / Stop Capture** toggle button, a **Clear** button (resets the decoder to hunt for a new VIS header), a **Decode Audio** button (decodes a recorded WAV or FLAC file), and a **Save Image** button (saves the most recently decoded image).
 
-The controls include a **Start Capture / Stop Capture** toggle button, a **Clear** button (resets the decoder to hunt for a new VIS header), and a **Save Image** button (saves the most recently decoded image).
+Below it is the **image preview area**, which shows the image currently being decoded (or the most recently completed image).
 
 The **status label** shows the detected mode name, VIS code, and decode progress (for example, "Robot 36 — VIS 8 — 180/240 lines").
 
@@ -296,13 +296,13 @@ The app will automatically resize your image to match the selected SSTV mode's n
 
 #### Image fit status
 
-After loading an image, a coloured status bar appears below the preview showing how your image compares to the selected mode's target dimensions:
+After loading an image, a status line appears below the preview showing how your image compares to the selected mode's target dimensions:
 
-- **Green — "…matches … target — TX will encode at native resolution."**  Your image is already the exact pixel dimensions for the selected mode. No scaling of any kind will occur.
+- **Plain — "…matches … target — TX will encode at native resolution."**  Your image is already the exact pixel dimensions for the selected mode. No scaling of any kind will occur.
 
-- **Green — "…aspect matches; LANCZOS resize on TX, no distortion."**  Your image has the correct aspect ratio (width-to-height proportion) but a different pixel size. The app will scale it up or down using LANCZOS resampling — the highest-quality resize algorithm, which preserves sharp edges and fine detail. The result looks exactly like your original, just at a different size.
+- **Plain — "…aspect matches; LANCZOS resize on TX, no distortion."**  Your image has the correct aspect ratio (width-to-height proportion) but a different pixel size. The app will scale it up or down using LANCZOS resampling — the highest-quality resize algorithm, which preserves sharp edges and fine detail. The result looks exactly like your original, just at a different size.
 
-- **Amber — "…aspect mismatch; image will be stretched."**  Your image's proportions don't match the selected mode. Transmitting as-is will stretch it to fit, which distorts faces and shapes. To fix this, use **Edit Image → Auto-fit Crop** to trim the image to the correct aspect ratio before transmitting.
+- **Highlighted in amber — "…aspect mismatch; image will be stretched."**  Your image's proportions don't match the selected mode. Transmitting as-is will stretch it to fit, which distorts faces and shapes. To fix this, use **Edit Image → Auto-fit Crop** to trim the image to the correct aspect ratio before transmitting.
 
 **What is LANCZOS?**  LANCZOS (also written Lanczos) is a mathematical resampling filter that produces the sharpest, most accurate results when enlarging or shrinking an image. It is the same algorithm used by professional photo editing software. You do not need to do anything to enable it — the app uses it automatically whenever a resize is needed.
 
@@ -345,7 +345,7 @@ v0.3 replaces the old text-overlay button bar with a full **template compositor*
 
 **Template Gallery** — A scrollable grid of thumbnails showing every template you have, each rendered live with your current TX photo and QSO state so the previews look exactly like what will go out on the air. Filter chips above the grid (**All / CQ / Reply / 73 / Custom**) narrow the list by role. Click a thumbnail to select it for transmission; the selected card is highlighted. Use the **+ New…** button to author a new template, or right-click any thumbnail for **Edit / Duplicate / Rename / Delete**. Double-clicking a thumbnail opens it in the editor.
 
-**QSO State** — Three small fields next to the gallery: **ToCall**, **RST**, and **Name**. These feed the live tokens (`%o` / `{tocall}`, `%r` / `{rst}`, `%name_o` / `{tocallname}`) inside every template, so you type the callsign once and every layer that references it updates in every preview at the same time. RST defaults to `595`. The fields persist for the current QSO and clear when you start a new one.
+**QSO State** — Three small fields below the gallery: **ToCall**, **RST**, and **Name**. These feed the live tokens (`%o` / `{tocall}`, `%r` / `{rst}`, `%name_o` / `{tocallname}`) inside every template, so you type the callsign once and every layer that references it updates in every preview at the same time. RST defaults to `595`. The fields persist for the current QSO and clear when you start a new one.
 
 When you click **Transmit**, the selected template is composited at the chosen mode's native resolution (your photo plus all layers, with tokens resolved against the current QSO state and rig frequency) and encoded directly — no separate "burn-in" step is needed.
 
