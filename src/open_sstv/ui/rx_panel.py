@@ -53,6 +53,7 @@ from PySide6.QtWidgets import (
 )
 
 from open_sstv.core.modes import Mode
+from open_sstv.ui.button_styles import style_primary
 from open_sstv.ui.image_gallery import ImageGalleryWidget, _pil_to_pixmap
 from open_sstv.ui.utils import scaled_pixmap_for
 from open_sstv.ui.workers import RX_LISTENING
@@ -93,48 +94,35 @@ class RxPanel(QWidget):
 
         layout = QVBoxLayout(self)
 
-        # --- Start/Stop + Clear row ---
+        # --- One control row: live capture on the left, files on the right ---
         button_row = QHBoxLayout()
         self._start_btn = QPushButton("Start Capture")
-        self._start_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
+        style_primary(self._start_btn)
         self._start_btn.clicked.connect(self._on_start_clicked)
-        button_row.addWidget(self._start_btn)
+        button_row.addWidget(self._start_btn, stretch=1)
 
         self._clear_btn = QPushButton("Clear")
-        self._clear_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
+        self._clear_btn.setToolTip("Drop the current decode and listen for a new one")
         self._clear_btn.clicked.connect(self.clear_requested.emit)
         button_row.addWidget(self._clear_btn)
 
+        button_row.addSpacing(12)
+        # Offline decode.  Always enabled: a file can be decoded while live
+        # capture runs, and both kinds of result land in the same gallery.
+        self._decode_audio_btn = QPushButton("Decode Audio")
+        self._decode_audio_btn.setToolTip("Decode a recorded WAV or FLAC file")
+        self._decode_audio_btn.clicked.connect(self.decode_audio_file_requested.emit)
+        button_row.addWidget(self._decode_audio_btn)
+
         self._save_btn = QPushButton("Save Image")
-        self._save_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
         self._save_btn.setEnabled(False)
         self._save_btn.clicked.connect(self._on_save_clicked)
         button_row.addWidget(self._save_btn)
         layout.addLayout(button_row)
 
-        # --- Decode Audio button (offline decode) ---
-        # On its own row beneath Start/Stop/Save so it doesn't crowd
-        # the live-capture controls.  Always enabled — the user can
-        # decode a file even while live capture is running (results
-        # interleave in the same gallery, which is the right UX since
-        # both produce decoded images and the source is unambiguous
-        # from the gallery's per-thumb metadata).
-        self._decode_audio_btn = QPushButton("Decode Audio")
-        self._decode_audio_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        self._decode_audio_btn.clicked.connect(self.decode_audio_file_requested.emit)
-        layout.addWidget(self._decode_audio_btn)
-
         # --- Current / most-recent decoded image ---
         self._preview = QLabel("No image decoded yet")
-        self._preview.setMinimumSize(320, 240)
+        self._preview.setMinimumSize(240, 180)
         self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._preview.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding

@@ -27,8 +27,8 @@ from typing import TYPE_CHECKING
 
 from PIL import Image as PILImageModule
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import QApplication, QListView, QMenu
+from PySide6.QtGui import QIcon, QPainter, QPalette, QStandardItem, QStandardItemModel
+from PySide6.QtWidgets import QApplication, QListView, QMenu, QStyle
 
 from open_sstv.core.modes import Mode
 from open_sstv.ui.utils import pil_to_pixmap as _pil_to_pixmap
@@ -88,9 +88,14 @@ class ImageGalleryWidget(QListView):
         self.setResizeMode(QListView.ResizeMode.Adjust)
         self.setIconSize(_THUMB_SIZE)
         self.setSpacing(6)
-        # Reserve enough vertical room for the thumbnail plus the mode
-        # label Qt auto-renders underneath it.
-        self.setMinimumHeight(_THUMB_SIZE.height() + 40)
+        # Exactly one row: thumbnail, the mode label Qt renders underneath
+        # it, and the scrollbar.  Spare height goes to the preview instead.
+        self.setFixedHeight(
+            _THUMB_SIZE.height()
+            + self.fontMetrics().height()
+            + self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)
+            + 28
+        )
         self.setUniformItemSizes(True)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
@@ -122,6 +127,20 @@ class ImageGalleryWidget(QListView):
                 "decoded images will be kept in memory instead.",
                 exc_info=True,
             )
+
+    def paintEvent(self, event) -> None:  # noqa: N802 — Qt API
+        """Say what the strip is for while it is still empty."""
+        super().paintEvent(event)
+        if self._model.rowCount():
+            return
+        painter = QPainter(self.viewport())
+        painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
+        painter.drawText(
+            self.viewport().rect(),
+            Qt.AlignmentFlag.AlignCenter,
+            "Received images appear here",
+        )
+        painter.end()
 
     def _cleanup_tmpdir(self) -> None:
         """Remove the temp directory on process exit (atexit callback)."""
