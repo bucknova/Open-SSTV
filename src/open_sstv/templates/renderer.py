@@ -48,7 +48,8 @@ import PIL.ImageFont
 
 _log = logging.getLogger(__name__)
 
-from open_sstv.templates.fonts import resolve_font_path
+from open_sstv.image_io import upright
+from open_sstv.templates.fonts import is_font_available, resolve_font_path
 from open_sstv.templates.model import (
     GradientLayer,
     LayerBase,
@@ -291,9 +292,17 @@ def _make_gradient(
 
 
 def _load_font(
-    font_family: str, font_size_px: int, user_fonts_dir: Path | None = None
+    font_family: str,
+    font_size_px: int,
+    user_fonts_dir: Path | None = None,
+    *,
+    bold: bool = False,
 ) -> PIL.ImageFont.FreeTypeFont:
     """Load *font_family* at *font_size_px*, falling back on bad files.
+
+    ``bold`` (``TextLayer.weight``) picks the family's bold cut: a separate
+    "<family> Bold" font if there is one, or the Bold instance of a variable
+    font.  A family with neither keeps its only weight.
 
     H-6 (audit 4.7/v0.2.9): ``resolve_font_path`` only checks that the
     user-imported font *exists* on disk, not that it's a valid TTF/OTF.
@@ -305,6 +314,10 @@ def _load_font(
     in the log but the transmission still renders (with the wrong font,
     which is recoverable, rather than no image, which is not).
     """
+    if bold and "bold" not in font_family.lower():
+        bold_family = f"{font_family} Bold"
+        if is_font_available(bold_family, user_fonts_dir=user_fonts_dir):
+            font_family = bold_family
     path = resolve_font_path(font_family, user_fonts_dir=user_fonts_dir)
     try:
         font = PIL.ImageFont.truetype(str(path), font_size_px)
@@ -345,7 +358,7 @@ def _load_font(
     # axis position — Regular for every Tier-1 we ship.  When the family
     # name carries Bold intent, snap to the Bold named instance.  No-ops on
     # static fonts since OSError is swallowed.
-    if "bold" in font_family.lower():
+    if bold or "bold" in font_family.lower():
         try:
             font.set_variation_by_name(b"Bold")
         except OSError:
@@ -882,7 +895,7 @@ def _fit_text(
     # Proportional shrink — one font load.
     shrunk_size = max(min_size, int(font_size_px * avail_w / mlw))
     if shrunk_size < font_size_px:
-        font = _load_font(layer.font_family, shrunk_size)
+        font = _load_font(layer.font_family, shrunk_size, bold=layer.weight == "bold")
         mlw = _max_line_w(font, text)
 
     # Word-wrap fallback if still overflowing.
@@ -930,7 +943,7 @@ def _rasterize_text(
     canvas_h: int,
 ) -> PIL.Image.Image:
     font_size_px = max(1, int(layer.font_size_pct / 100.0 * canvas_h))
-    font = _load_font(layer.font_family, font_size_px)
+    font = _load_font(layer.font_family, font_size_px, bold=layer.weight == "bold")
     resolved_text = _substitute_missing_glyphs(font, resolved_text)
 
     if layer.orientation == "stacked":
@@ -939,9 +952,46 @@ def _rasterize_text(
         resolved_text, font = _fit_text(layer, resolved_text, font, font_size_px, canvas_w)
         text_img, x, y = _render_horizontal_text(layer, resolved_text, canvas_w, canvas_h, font)
 
+    if layer.italic:
+        upright_w = text_img.width
+        text_img = _slant(text_img)
+        x -= (text_img.width - upright_w) // 2
+
     cell = PIL.Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     cell.paste(text_img, (x, y), text_img)
     return _apply_opacity(cell, layer.opacity)
+
+
+#: Horizontal shear for ``TextLayer.italic``, about 12 degrees.  None of the
+#: shipped fonts has an italic cut, so the slant is drawn.
+_ITALIC_SHEAR: float = 0.21
+
+
+def _slant(img: PIL.Image.Image) -> PIL.Image.Image:
+    """Shear *img* so its top leans right, widening it to fit."""
+    extra = math.ceil(img.height * _ITALIC_SHEAR)
+    _check_alloc(img.width + extra, img.height, "italic text")
+    return img.transform(
+        (img.width + extra, img.height),
+        PIL.Image.Transform.AFFINE,
+        (1, _ITALIC_SHEAR, -extra, 0, 1, 0),
+        resample=PIL.Image.Resampling.BICUBIC,
+    )
+
+
+def _rotate_cell(cell: PIL.Image.Image, degrees: float) -> PIL.Image.Image:
+    """Rotate a layer clockwise about the centre of what it drew.
+
+    *cell* is the full-canvas raster, so the canvas size doesn't change and
+    a corner that swings off the frame is clipped.
+    """
+    box = cell.getchannel("A").getbbox()
+    if box is None:
+        return cell
+    centre = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+    return cell.rotate(
+        -degrees, resample=PIL.Image.Resampling.BICUBIC, center=centre
+    )
 
 
 def _apply_opacity(img: PIL.Image.Image, opacity: float) -> PIL.Image.Image:
@@ -1073,6 +1123,8 @@ def _render_layers(
             continue
 
         if cell is not None:
+            if layer.rotation_deg % 360:
+                cell = _rotate_cell(cell, layer.rotation_deg)
             canvas = PIL.Image.alpha_composite(canvas, cell)
 
     return canvas.convert("RGB")
@@ -1115,7 +1167,7 @@ def _rasterize_layer(
                 _station_img_cache[layer.path] = None
             else:
                 try:
-                    _station_img_cache[layer.path] = PIL.Image.open(resolved)
+                    _station_img_cache[layer.path] = upright(PIL.Image.open(resolved))
                 except (OSError, PIL.Image.DecompressionBombError) as exc:
                     _log.warning("Could not open station image %s: %s", resolved, exc)
                     _station_img_cache[layer.path] = None

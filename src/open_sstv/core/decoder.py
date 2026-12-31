@@ -50,7 +50,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -79,7 +79,7 @@ from open_sstv.core.sync_tracker import (
     sync_score,
     track_line_starts,
 )
-from open_sstv.core.vis import detect_vis_afc
+from open_sstv.core.vis import VisResult, detect_vis_afc
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -125,10 +125,15 @@ def decode_wav(
 ) -> DecodedImage | None:
     """Decode an audio buffer into a single SSTV image.
 
-    Use the first recognised VIS header in the buffer. Both live and batch
-    decoding skip codes outside ``MODE_TABLE``. If no known header is present,
-    ``sync_detect`` identifies the mode and first line from line sync.
-    Return ``None`` if the mode is unknown or the image is incomplete.
+    Returns the first image that decodes. A header that isn't a mode in
+    ``MODE_TABLE`` (noise, or a mode we don't support), or whose image is
+    cut short, is skipped and the search goes on behind it, as in the live
+    decoder. If the buffer holds no known header at all, ``sync_detect``
+    identifies the mode and first line from line sync. Returns ``None`` if
+    nothing in the buffer decodes.
+
+    Works through the buffer a piece at a time, so memory use depends on the
+    length of one image rather than of the whole recording.
 
     Parameters
     ----------
@@ -138,63 +143,109 @@ def decode_wav(
         Sample rate of ``samples`` in Hz. Anything reasonable for SSTV
         works (44.1 kHz and 48 kHz are the common cases).
     """
-    arr = np.asarray(samples, dtype=np.float64)
+    arr = np.asarray(samples)
     if arr.ndim != 1 or arr.size == 0:
         return None
-    arr = _sanitize_audio(arr)
 
-    # Limit VIS and sync detection to the SSTV band. Otherwise the Hilbert
-    # transform includes noise from DC to Nyquist. Pixel filtering uses a
-    # narrower band of the raw audio. Zero-phase filtering (``sosfiltfilt``) is
-    # mandatory — any group delay would shift sync positions and corrupt
-    # the per-line pixel slicing downstream. See ``dsp_utils`` for the
-    # band edges.
-    filtered = _bandpass(arr, fs)
-
-    vis, mode, search_from = None, None, 0
-    while mode is None:
-        vis = detect_vis_afc(filtered[search_from:], fs)
-        if vis is None:
-            break
+    search_from = 0
+    known_header = False
+    while (vis := _next_header(arr, fs, search_from)) is not None:
         mode = mode_from_vis(vis.code)
-        if mode is None:
-            # Allow overlapping headers after an unknown code, as in ``Decoder._feed_idle``.
-            search_from += max(1, vis.end - int(_UNKNOWN_VIS_KEEP_S * fs))
-    if vis is not None and mode is not None:
-        vis_code, vis_end = vis.code, search_from + vis.end
-        offset, snr_db = vis.offset_hz, vis.snr_db
-    else:
-        # The recording may start mid-image, or noise may obscure the VIS.
-        found = _find_sync_lock(filtered, fs)
-        if found is None:
-            return None
-        start, lock = found
-        mode = lock.mode
-        vis_code = MODE_TABLE[mode].vis_code
-        vis_end = start + _sync_start_vis_end(MODE_TABLE[mode], fs, lock)
-        offset, snr_db = lock.offset_hz, lock.snr_db
+        if mode is not None:
+            known_header = True
+            image = _decode_image_at(
+                arr, fs, mode, vis.end, vis.offset_hz, vis.snr_db
+            )
+            if image is not None:
+                return DecodedImage(image=image, mode=mode, vis_code=vis.code)
+        # A false header can end inside the leader of a real one, so keep a
+        # little of what came before.  The rejected header can't be found
+        # again: too little of its own leader is left.
+        search_from = max(
+            search_from + 1, vis.end - int(_UNKNOWN_VIS_KEEP_S * fs)
+        )
+    if known_header:
+        return None
 
-    spec = MODE_TABLE[mode]
-    # Use the AFC offset from the leader or sync pulses to centre the sync
-    # bandpass and mix pixel tones back to nominal frequencies. Pixel filter
-    # width depends on the measured SNR.
-    if offset:
-        filtered = _bandpass(arr, fs, offset)
-    inst = baseband_frequency(
-        arr, fs, bandwidth_hz=demod_bandwidth_for_snr(snr_db, spec), offset_hz=offset
+    # The recording may start mid-image, or noise may obscure the VIS.
+    found = _find_sync_lock(arr, fs)
+    if found is None:
+        return None
+    start, lock = found
+    spec = MODE_TABLE[lock.mode]
+    vis_end = start + _sync_start_vis_end(spec, fs, lock)
+    image = _decode_image_at(
+        arr, fs, lock.mode, vis_end, lock.offset_hz, lock.snr_db
     )
-    line_starts = _line_grid(spec, filtered, fs, vis_end, offset, refine=True)
+    if image is None:
+        return None
+    return DecodedImage(image=image, mode=lock.mode, vis_code=spec.vis_code)
+
+
+#: VIS search window for ``decode_wav``, and how far consecutive windows
+#: overlap.  The overlap must exceed one header (910 ms).
+_HEADER_WINDOW_S: float = 30.0
+_HEADER_OVERLAP_S: float = 2.0
+#: Context around one image: before the VIS end (for the filters to settle),
+#: and after the nominal end (clock drift; the sync search looks past the
+#: last line).
+_IMAGE_LEAD_S: float = 2.0
+_IMAGE_TAIL_S: float = 2.0
+_IMAGE_STRETCH: float = 1.02
+
+
+def _next_header(arr: NDArray, fs: int, start: int) -> VisResult | None:
+    """First VIS header at or after *start*, with ``end`` relative to ``arr``."""
+    window = int(_HEADER_WINDOW_S * fs)
+    step = window - int(_HEADER_OVERLAP_S * fs)
+    while start < arr.size:
+        piece = _sanitize_audio(arr[start : start + window].astype(np.float64))
+        found = detect_vis_afc(_bandpass(piece, fs), fs)
+        if found is not None:
+            return replace(found, end=start + found.end)
+        if start + window >= arr.size:
+            return None
+        start += step
+    return None
+
+
+def _decode_image_at(
+    arr: NDArray, fs: int, mode: Mode, vis_end: int, offset_hz: float, snr_db: float
+) -> Image.Image | None:
+    """Decode the *mode* image whose VIS header ends at sample *vis_end*.
+
+    ``offset_hz`` and ``snr_db`` are measured on the leader or the sync
+    pulses. The offset centres the sync bandpass and mixes pixel tones back
+    to nominal frequencies. The SNR sets the pixel filter width.
+    """
+    spec = MODE_TABLE[mode]
+    decoder = _PIXEL_DECODERS.get(mode)
+    if decoder is None:
+        return None
+    begin = max(0, vis_end - int(_IMAGE_LEAD_S * fs))
+    image_s = spec.line_time_ms / 1000.0 * spec.height * _IMAGE_STRETCH
+    end = vis_end + int((image_s + _IMAGE_TAIL_S) * fs)
+    piece = _sanitize_audio(arr[begin:end].astype(np.float64))
+    vis_end -= begin
+
+    # Limit sync detection to the SSTV band. Otherwise the Hilbert transform
+    # includes noise from DC to Nyquist. Pixel filtering uses a narrower band
+    # of the raw audio. Zero-phase filtering (``sosfiltfilt``) is mandatory:
+    # any group delay would shift sync positions and corrupt the per-line
+    # pixel slicing downstream. See ``dsp_utils`` for the band edges.
+    filtered = _bandpass(piece, fs, offset_hz)
+    line_starts = _line_grid(spec, filtered, fs, vis_end, offset_hz, refine=True)
     # The grid ends at the last complete sync search window.
     # Reject short grids to avoid filling missing rows with black.
     if len(line_starts) < spec.height:
         return None
-    decoder = _PIXEL_DECODERS.get(mode)
-    if decoder is None:
-        return None
-    image = decoder(inst, fs, spec, line_starts)
-    if image is None:
-        return None
-    return DecodedImage(image=image, mode=mode, vis_code=vis_code)
+    inst = baseband_frequency(
+        piece,
+        fs,
+        bandwidth_hz=demod_bandwidth_for_snr(snr_db, spec),
+        offset_hz=offset_hz,
+    )
+    return decoder(inst, fs, spec, line_starts)
 
 
 #: Idle search window and interval for line sync. The 12 s window covers
@@ -206,20 +257,22 @@ _SYNC_CHECK_INTERVAL_S: float = 2.0
 _VIS_WATCH_INTERVAL_S: float = 1.0
 
 
-def _find_sync_lock(filtered: NDArray, fs: int) -> tuple[int, SyncLock] | None:
-    """Return the first line-sync lock as ``(window_start, lock)``.
+def _find_sync_lock(arr: NDArray, fs: int) -> tuple[int, SyncLock] | None:
+    """Return the first line-sync lock in raw audio as ``(window_start, lock)``.
 
     Search ``_SYNC_WINDOW_S`` windows in half-window steps to limit
-    the effect of clock drift on the fold.
+    the effect of clock drift on the fold. Each window is filtered on its
+    own, so memory use doesn't grow with the recording.
     """
     win = int(_SYNC_WINDOW_S * fs)
     step = win // 2
     start = 0
     while True:
-        lock = detect_line_sync(filtered[start : start + win], fs)
+        piece = _sanitize_audio(arr[start : start + win].astype(np.float64))
+        lock = detect_line_sync(_bandpass(piece, fs), fs)
         if lock is not None:
             return start, lock
-        if start + win >= filtered.size:
+        if start + win >= arr.size:
             return None
         start += step
 

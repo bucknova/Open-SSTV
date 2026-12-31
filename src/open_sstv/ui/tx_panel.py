@@ -54,6 +54,7 @@ from PySide6.QtWidgets import (
 
 from open_sstv.core.encoder import DEFAULT_SAMPLE_RATE
 from open_sstv.core.modes import MODE_TABLE, Mode
+from open_sstv.image_io import upright
 from open_sstv.templates import manager as template_manager
 from open_sstv.templates.context import build_tx_context
 from open_sstv.templates.context import (
@@ -329,6 +330,7 @@ class TxPanel(QWidget):
         try:
             img = Image.open(path)
             img.load()
+            img = upright(img)
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             self._status.setText(f"Failed to load: {exc}")
             return
@@ -337,7 +339,9 @@ class TxPanel(QWidget):
         self._base_image = img.copy()
         self._current_path = path
 
-        pix = QPixmap(str(path))
+        # From the decoded image, not the file: QPixmap ignores the EXIF
+        # orientation, so the preview would disagree with what is sent.
+        pix = _pil_to_pixmap(img)
         if not pix.isNull():
             self._preview_source = pix
             self._update_preview_pixmap()
@@ -563,6 +567,20 @@ class TxPanel(QWidget):
         # gallery re-emits ``template_selected`` with the fresh object.
         self._gallery.reload_templates()
         self._gallery.select_path(path)
+
+    def close_editors(self) -> bool:
+        """Close every open template editor, asking about unsaved edits.
+
+        Returns ``False`` if the user cancelled, in which case the caller
+        must not go on closing the app.
+        """
+        for editor in list(self._open_editors):
+            if editor.is_dirty():
+                editor.raise_()
+                editor.reject()
+                if editor.isVisible():
+                    return False
+        return True
 
     @Slot(int)
     def _on_editor_finished(self, _result: int) -> None:

@@ -173,6 +173,16 @@ class TestConnect:
 
 
 class TestControl:
+    @pytest.mark.parametrize(
+        ("mode", "edges"),
+        [("USB", "0 2800"), ("DIGU", "0 2800"), ("LSB", "-2800 0"), ("DIGL", "-2800 0")],
+    )
+    def test_filter_is_on_the_modes_own_side(
+        self, rig: FlexRig, radio: FakeFlex, mode: str, edges: str
+    ) -> None:
+        rig.set_mode(mode, 2800)
+        assert f"filt 0 {edges}" in radio.commands
+
     def test_set_ptt_sends_xmit_and_tracks_state(
         self, rig: FlexRig, radio: FakeFlex
     ) -> None:

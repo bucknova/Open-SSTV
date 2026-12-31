@@ -41,7 +41,7 @@ import serial
 
 _log = logging.getLogger(__name__)
 
-from open_sstv.radio.exceptions import RigCommandError, RigConnectionError
+from open_sstv.radio.exceptions import RigCommandError, RigConnectionError, RigError
 
 # termios.error is raised by reset_input_buffer() / tcflush() on a USB unplug.
 # It does NOT inherit from OSError (its MRO is termios.error → Exception) so a
@@ -93,8 +93,14 @@ def _open_port(
     *,
     timeout: float,
     write_timeout: float = 1.0,
+    rts: bool = False,
 ) -> serial.Serial:
     """Open *port* with **both** modem control lines held low.
+
+    ``rts=True`` raises RTS instead.  Only ``KenwoodRig`` asks for it, and
+    only when the operator opted in: some Kenwoods (the TS-2000 among them)
+    use hardware flow control and send nothing while RTS is low, but on an
+    interface that wires RTS to PTT the same line keys the radio.
 
     ``serial.Serial(port, ...)`` opens immediately, and pyserial's
     ``SerialBase.__init__`` defaults ``_dtr_state`` and ``_rts_state`` to
@@ -128,7 +134,7 @@ def _open_port(
     # the port is already open, so assigning here just seeds the state
     # that open() will apply.
     ser.dtr = False
-    ser.rts = False
+    ser.rts = rts
     ser.open()
     return ser
 
@@ -617,9 +623,17 @@ class KenwoodRig:
         self,
         port: str,
         baud_rate: int = 9600,
+        rts_high: bool = False,
     ) -> None:
         self._port = port
         self._baud_rate = baud_rate
+        #: Hold RTS high while connected (see ``_open_port``).  RTS is only
+        #: raised, never used to pause our own writes, so a radio that drops
+        #: CTS can't hold up the ``RX;`` that unkeys it.
+        self._rts_high = rts_high
+        #: Payload of the radio's ``ID`` reply ("017", "019", ...), or
+        #: ``None`` until it has answered once.
+        self._model_id: str | None = None
         self._ser: serial.Serial | None = None
         self._lock = threading.Lock()
 
@@ -634,7 +648,7 @@ class KenwoodRig:
                 return
             try:
                 self._ser = _open_port(
-                    self._port, self._baud_rate, timeout=0.5
+                    self._port, self._baud_rate, timeout=0.5, rts=self._rts_high
                 )
                 self._ser.reset_input_buffer()
             except _SERIAL_IO_ERRORS as exc:
@@ -711,11 +725,46 @@ class KenwoodRig:
         )
 
     def set_ptt(self, on: bool) -> None:
-        # TX1;/RX; are set commands — use write-only path for robustness.
+        # TX/RX are set commands — use write-only path for robustness.
         # Kenwood radios generally echo set commands, but some firmware
         # versions and Elecraft models may not; write-only avoids a
         # potential 1-second timeout on every key.
-        self._write_command("TX1" if on else "RX")
+        self._write_command(self._key_command() if on else "RX")
+
+    def _key_command(self) -> str:
+        """The transmit command this radio's own reference documents.
+
+        ``TX1`` keys with the data input on the TS-590/890 family, but its
+        meaning isn't universal:
+
+        * Elecraft (``ID017``, or a non-numeric/one-digit ID from a K4 in
+          K41 mode) documents only a bare ``TX;``.
+        * TS-2000 (``ID019``): ``TX1`` transmits on the *sub-receiver's*
+          band; ``TX0`` is the main transceiver.
+
+        The ID is normally cached by the connect-time ``ping()``.  If the
+        radio has never answered it, keep the ``TX1`` default.
+        """
+        if self._model_id is None:
+            try:
+                self._read_model_id(deadline_s=_DIAG_DEADLINE_S)
+            except RigError as exc:
+                _log.debug("Kenwood: no ID before keying (%s)", exc)
+        model = self._model_id
+        if model is None:
+            return "TX1"
+        if model == "019":
+            return "TX0"
+        if model == "017" or not (len(model) == 3 and model.isdigit()):
+            return "TX"
+        return "TX1"
+
+    def _read_model_id(self, deadline_s: float = 1.0) -> None:
+        """Query ``ID`` and remember the answer."""
+        resp = self._command("ID", deadline_s=deadline_s)
+        if not resp.startswith("ID"):
+            raise RigConnectionError("No valid ID response from radio")
+        self._model_id = resp[2:].rstrip(";").strip()
 
     def get_strength(self) -> int:
         resp = self._command("SM0", deadline_s=_DIAG_DEADLINE_S)
@@ -732,9 +781,16 @@ class KenwoodRig:
         return 0
 
     def ping(self) -> None:
-        resp = self._command("ID")
-        if not resp.startswith("ID"):
-            raise RigConnectionError("No valid ID response from radio")
+        try:
+            self._read_model_id()
+        except RigError as exc:
+            if self._rts_high or self._model_id is not None:
+                raise
+            raise RigConnectionError(
+                f"{exc} If the port and baud rate are right, the radio may "
+                "use hardware flow control: try \"Hold RTS high\" in "
+                "Settings → Radio."
+            ) from exc
 
     def _write_command(self, cmd: str) -> None:
         """Write a set command without waiting for a response.
@@ -1077,12 +1133,13 @@ def create_serial_rig(
     baud_rate: int = 9600,
     ci_v_address: int = 0x94,
     ptt_line: str = "DTR",
+    kenwood_rts_high: bool = False,
 ) -> SerialPttRig | IcomCIVRig | KenwoodRig | YaesuRig:
     """Factory: create the right serial rig backend from a protocol name."""
     if protocol == "Icom CI-V":
         return IcomCIVRig(port, baud_rate=baud_rate, ci_v_address=ci_v_address)
     if protocol == "Kenwood / Elecraft":
-        return KenwoodRig(port, baud_rate=baud_rate)
+        return KenwoodRig(port, baud_rate=baud_rate, rts_high=kenwood_rts_high)
     if protocol == "Yaesu CAT":
         return YaesuRig(port, baud_rate=baud_rate)
     return SerialPttRig(port, baud_rate=baud_rate, ptt_line=ptt_line)

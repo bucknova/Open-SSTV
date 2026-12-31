@@ -206,3 +206,45 @@ def test_pil_value_error_is_reported_not_raised(
     img = _img()
     monkeypatch.setattr(img, "save", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad mode")))
     assert window._autosave_image(img, Mode.MARTIN_M1, "rx") is None
+
+
+# --- Unsaved template edits -------------------------------------------------
+
+
+def _open_dirty_editor(window: MainWindow):
+    from open_sstv.templates.model import Template
+
+    panel = window._tx_panel
+    panel._open_editor(Template(name="Draft"), None)
+    editor = panel._open_editors[-1]
+    editor._template.name = "Draft, edited"
+    assert editor.is_dirty()
+    return editor
+
+
+def test_closing_the_window_asks_about_unsaved_template_edits(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window.show()
+    editor = _open_dirty_editor(window)
+    monkeypatch.setattr(editor, "_ask_save_changes", lambda: "cancel")
+    assert window.close() is False
+    assert window._closing is False
+    assert editor.isVisible()
+
+    monkeypatch.setattr(editor, "_ask_save_changes", lambda: "discard")
+    assert window.close() is True
+    assert window._teardown_complete
+
+
+def test_quitting_by_signal_never_asks(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dialog here would hold up the PTT-off of a SIGTERM."""
+    window.show()
+    editor = _open_dirty_editor(window)
+    monkeypatch.setattr(
+        editor, "_ask_save_changes", lambda: pytest.fail("must not prompt")
+    )
+    window.close_without_prompts()
+    assert window._teardown_complete

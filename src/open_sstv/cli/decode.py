@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""``sstv-app-decode`` — decode an SSTV WAV file into an image.
+"""``open-sstv-decode`` — decode an SSTV WAV file into an image.
 
 Usage::
 
-    sstv-app-decode in.wav -o out.png
-    sstv-app-decode in.wav -o out.png --quiet
+    open-sstv-decode in.wav -o out.png
+    open-sstv-decode in.wav -o out.png --quiet
 
 A thin argparse wrapper around ``open_sstv.core.decoder.decode_wav``.
-The companion to ``sstv-app-encode``: together they let us run an
+The companion to ``open-sstv-encode``: together they let us run an
 encode→decode round-trip on the command line without bringing up Qt
 or audio hardware. This is the headless smoke test for the entire
 RX pipeline.
@@ -40,7 +40,7 @@ from open_sstv.core.decoder import decode_wav
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="sstv-app-decode",
+        prog="open-sstv-decode",
         description=(
             "Decode an SSTV WAV file into an image. The mode is detected "
             "automatically from the VIS header. Returns a non-zero exit "
@@ -78,7 +78,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _read_wav(path: Path) -> tuple[np.ndarray, int]:
-    """Load a WAV file as a mono float64 buffer plus its sample rate.
+    """Load a WAV file as a mono float32 buffer plus its sample rate.
 
     Thin wrapper around ``open_sstv.audio.file_io.load_audio_file`` kept
     for backwards compatibility with any external callers that imported
@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if not args.wav.exists():
-        print(f"sstv-app-decode: input not found: {args.wav}", file=sys.stderr)
+        print(f"open-sstv-decode: input not found: {args.wav}", file=sys.stderr)
         return 1
 
     try:
@@ -102,17 +102,17 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, EOFError, wave.Error) as exc:
         # v0.6.14 audit (CLI low): EOFError (empty .wav from stdlib wave)
         # used to escape as a traceback.
-        print(f"sstv-app-decode: failed to read WAV: {exc}", file=sys.stderr)
+        print(f"open-sstv-decode: failed to read audio: {exc}", file=sys.stderr)
         return 1
     except ImportError as exc:
         # FLAC input without the optional ``soundfile`` package.
-        print(f"sstv-app-decode: {exc}", file=sys.stderr)
+        print(f"open-sstv-decode: {exc}", file=sys.stderr)
         return 1
 
     result = decode_wav(samples, fs)
     if result is None:
         print(
-            "sstv-app-decode: no SSTV header found, or unsupported mode",
+            "open-sstv-decode: no SSTV header found, or unsupported mode",
             file=sys.stderr,
         )
         return 1
@@ -133,15 +133,15 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         result.image.save(args.output)
     except OSError as exc:
-        print(f"sstv-app-decode: failed to write image: {exc}", file=sys.stderr)
+        print(f"open-sstv-decode: failed to write image: {exc}", file=sys.stderr)
         return 1
     except ValueError as exc:
-        print(f"sstv-app-decode: failed to write image: {exc}", file=sys.stderr)
+        print(f"open-sstv-decode: failed to write image: {exc}", file=sys.stderr)
         return 1
 
     if not args.quiet:
         print(
-            f"sstv-app-decode: wrote {args.output} "
+            f"open-sstv-decode: wrote {args.output} "
             f"(mode={result.mode.value}, vis=0x{result.vis_code:02x}, "
             f"size={result.image.size[0]}x{result.image.size[1]})"
         )
