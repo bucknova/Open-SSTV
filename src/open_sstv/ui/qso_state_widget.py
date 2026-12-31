@@ -23,6 +23,7 @@ from __future__ import annotations
 from PySide6.QtCore import QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QComboBox,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -91,116 +92,107 @@ class QSOStateWidget(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(2)
+        layout.setSpacing(4)
 
-        # --- Row 1: ToCall + RST sent/received ---
-        row1 = QHBoxLayout()
-        row1.setSpacing(6)
-
-        row1.addWidget(QLabel("ToCall:"))
-        self._tocall = QLineEdit()
-        self._tocall.setPlaceholderText("W0XYZ")
-        self._tocall.setMaximumWidth(100)
-        install_uppercase(self._tocall)
-        self._tocall.textChanged.connect(self._on_field_changed)
-        row1.addWidget(self._tocall)
-
+        # --- Header: QSO number and actions ---
+        header = QHBoxLayout()
+        header.setSpacing(6)
+        header.addWidget(QLabel("QSO"))
         self._serial_label = QLabel()
         self._serial_label.setToolTip(
             "QSO number this session — the %q / {qso_serial} template token. "
             "Clear QSO advances it."
         )
-        row1.addWidget(self._serial_label)
+        header.addWidget(self._serial_label)
         self._update_serial_label()
+        header.addStretch(1)
 
-        row1.addWidget(QLabel("RSTs:"))
-        self._rst = QComboBox()
-        self._rst.setEditable(True)
-        self._rst.setMaximumWidth(70)
-        for r in _RST_PRESETS:
-            self._rst.addItem(r)
-        self._rst.setCurrentText("595")
-        self._rst.currentTextChanged.connect(self._on_field_changed)
-        row1.addWidget(self._rst)
-
-        # v0.6.7: RST received sits right next to RST sent — feeds the
-        # UDP QSO log only (see module docstring), not a template token.
-        row1.addWidget(QLabel("RSTr:"))
-        self._rst_received = QComboBox()
-        self._rst_received.setEditable(True)
-        self._rst_received.setMaximumWidth(70)
-        for r in _RST_PRESETS:
-            self._rst_received.addItem(r)
-        self._rst_received.setCurrentText("")
-        row1.addWidget(self._rst_received)
-
-        row1.addStretch(1)
         self._clear_btn = QPushButton("Clear QSO")
-        self._clear_btn.setMaximumWidth(90)
         self._clear_btn.clicked.connect(self.clear)
-        row1.addWidget(self._clear_btn)
+        header.addWidget(self._clear_btn)
 
         # v0.4: one-click path to the logbook while working a contact —
         # same destination as Tools → Logbook… (Cmd/Ctrl+L).
         self._logbook_btn = QPushButton("Logbook…")
-        self._logbook_btn.setMaximumWidth(90)
         self._logbook_btn.setToolTip("Open the logbook window (Ctrl+L / Cmd+L)")
         self._logbook_btn.clicked.connect(self.logbook_requested)
-        row1.addWidget(self._logbook_btn)
+        header.addWidget(self._logbook_btn)
 
         # v0.6.7: one-click UDP QSO-log broadcast — sent once per QSO from
         # whatever is currently in this bar, independent of the local
         # logbook database.  See ``logbook.udp_log``.
         self._udp_log_btn = QPushButton("External Log")
-        self._udp_log_btn.setMaximumWidth(100)
         self._udp_log_btn.setToolTip(
             "Send this QSO as a UDP log message to a companion logging "
             "app (Settings → Logging)"
         )
         self._udp_log_btn.clicked.connect(self.udp_log_requested)
-        row1.addWidget(self._udp_log_btn)
+        header.addWidget(self._udp_log_btn)
+        layout.addLayout(header)
 
-        layout.addLayout(row1)
+        # --- Fields: one grid, so both rows line up ---
+        # Added in reading order, which is also the Tab order.
+        fields = QGridLayout()
+        fields.setHorizontalSpacing(6)
+        fields.setVerticalSpacing(4)
+        fields.setColumnStretch(1, 2)
+        fields.setColumnStretch(7, 3)
 
-        # --- Row 2: Name / QTH / Grid (v0.6.7 adds QTH + Grid) ---
-        # Name still resolves the {tocall_name} template token; QTH/Grid
-        # are UDP-QSO-log-only (see module docstring).
-        row2 = QHBoxLayout()
-        row2.setSpacing(6)
-        row2.addWidget(QLabel("Name:"))
+        def add(row: int, col: int, label: str, field: QWidget, span: int = 1) -> None:
+            fields.addWidget(QLabel(label), row, col)
+            fields.addWidget(field, row, col + 1, 1, span)
+
+        self._tocall = QLineEdit()
+        self._tocall.setPlaceholderText("W0XYZ")
+        self._tocall.setMinimumWidth(90)
+        install_uppercase(self._tocall)
+        self._tocall.textChanged.connect(self._on_field_changed)
+        add(0, 0, "ToCall:", self._tocall)
+
+        self._rst = QComboBox()
+        self._rst.setEditable(True)
+        self._rst.setFixedWidth(70)
+        self._rst.setToolTip("Signal report you send")
+        for r in _RST_PRESETS:
+            self._rst.addItem(r)
+        self._rst.setCurrentText("595")
+        self._rst.currentTextChanged.connect(self._on_field_changed)
+        add(0, 2, "RSTs:", self._rst)
+
+        # v0.6.7: RST received feeds the QSO logs only (see module
+        # docstring), not a template token.
+        self._rst_received = QComboBox()
+        self._rst_received.setEditable(True)
+        self._rst_received.setFixedWidth(70)
+        self._rst_received.setToolTip("Signal report you received")
+        for r in _RST_PRESETS:
+            self._rst_received.addItem(r)
+        self._rst_received.setCurrentText("")
+        add(0, 4, "RSTr:", self._rst_received)
+
         self._name = QLineEdit()
         self._name.setPlaceholderText("Optional")
-        self._name.setMaximumWidth(100)
         self._name.textChanged.connect(self._on_field_changed)
-        row2.addWidget(self._name)
+        add(0, 6, "Name:", self._name)
 
-        row2.addWidget(QLabel("QTH:"))
         self._qth = QLineEdit()
         self._qth.setPlaceholderText("Optional")
-        self._qth.setMaximumWidth(100)
-        row2.addWidget(self._qth)
+        add(1, 0, "QTH:", self._qth)
 
-        row2.addWidget(QLabel("Grid:"))
         self._grid = QLineEdit()
         self._grid.setPlaceholderText("EN34")
-        self._grid.setMaximumWidth(70)
+        self._grid.setFixedWidth(70)
         self._grid.setMaxLength(GRID_MAX_LEN)
         install_uppercase(self._grid)
-        row2.addWidget(self._grid)
-        row2.addStretch(1)
-        layout.addLayout(row2)
+        add(1, 2, "Grid:", self._grid)
 
-        # --- Row 3: free-form note (unhidden in v0.4) ---
         # Resolves the {note} template token and pre-fills the Notes
         # field of the v0.4 log-QSO capture dialog.
-        row3 = QHBoxLayout()
-        row3.setSpacing(6)
-        row3.addWidget(QLabel("Note:"))
         self._note = QLineEdit()
         self._note.setPlaceholderText("Optional — logged with the QSO")
         self._note.textChanged.connect(self._on_field_changed)
-        row3.addWidget(self._note, stretch=1)
-        layout.addLayout(row3)
+        add(1, 4, "Note:", self._note, span=3)
+        layout.addLayout(fields)
 
     # === Public API ===
 

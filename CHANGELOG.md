@@ -36,6 +36,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Tidier main window.** Transmit and Start Capture now stand out as each
+  side's main button, and Stop turns red while you're transmitting. The
+  image and mode controls sit together above the preview, Decode Audio
+  shares a row with the other receive buttons, and the QSO fields line up
+  in two rows. Test Tone, which keys the transmitter, has moved away from
+  Connect Rig.
+- **The main window fits smaller screens.** Its minimum height is about
+  100 pixels lower, and it no longer grows when a transmission starts.
 - **Less image noise on weak signals.** The pixel filter narrows as signals
   weaken. At about 8 dB SNR and above, callsigns and other text stay at
   least as sharp as with the previous filter.
@@ -98,6 +106,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The app warns you, and keeps the old file if you save.
 - Settings keeps a remote-access address set by hand in the config file.
 - Quitting asks about unsaved template edits.
+- Quitting no longer sometimes logs that the audio input is stuck when it
+  had stopped normally.
 - Templates: `rotation_deg`, `italic` and `weight` are now drawn.
 - TCI: the decoder follows a change of audio rate during capture.
 - `open-sstv-decode` reports a damaged FLAC file instead of crashing.

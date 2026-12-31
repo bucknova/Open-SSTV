@@ -179,6 +179,7 @@ class TestStderrDrain:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         import logging
+        import time
 
         # ~200 KB of stderr — triple the typical 64 KB pipe buffer.
         # Without a drain this child blocks on write(2) forever.
@@ -195,14 +196,13 @@ class TestStderrDrain:
         with caplog.at_level(logging.INFO, logger="open_sstv.radio.rigctld_launcher"):
             _drain_subprocess_stderr(proc, "fakectl")
             assert proc.wait(timeout=10) == 0, "child wedged — pipe not drained"
-        # Give the pump a beat to flush the tail.
-        import time
-
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            if any("chatter line 1999" in r.message for r in caplog.records):
-                break
-            time.sleep(0.05)
+            # Give the pump a beat to flush the tail, still inside at_level:
+            # leaving it restores WARNING and drops the remaining lines.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if any("chatter line 1999" in r.message for r in caplog.records):
+                    break
+                time.sleep(0.05)
         assert any("fakectl: hamlib chatter line 0000" in r.message for r in caplog.records)
         assert any("chatter line 1999" in r.message for r in caplog.records)
 

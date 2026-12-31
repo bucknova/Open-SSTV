@@ -163,10 +163,10 @@ contact). So this is a deliberately separate, manual action:
 
 The QSO bar now has two rows of fields:
 
-- **ToCall**, **RSTs** (sent), **RSTr** (received) — top row.
-- **Name**, **QTH**, **Grid** — second row. Grid is upper-cased as you
-  type, same as ToCall.
-- **Note** — third row, same free-form field the local logbook uses.
+- **ToCall**, **RSTs** (sent), **RSTr** (received), **Name** — top row.
+- **QTH**, **Grid**, **Note** — second row. Grid is upper-cased as you
+  type, same as ToCall. Note is the same free-form field the local
+  logbook uses.
 
 Everything else is filled in automatically at the moment you click:
 **time** is the click's UTC timestamp, **mode** is always `SSTV`, and
