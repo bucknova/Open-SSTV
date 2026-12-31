@@ -28,9 +28,10 @@ undirected audio is untouched.
 
 Linux/PipeWire only. Every public function degrades to "nothing to route"
 (``False`` / ``None`` / ``[]``) on any failure — pactl not installed, no
-PipeWire session, a timeout, unparseable output — never raises. A routing
-failure must fall back to exactly today's existing behaviour (play on the
-system default), never to something worse.
+PipeWire session, a timeout, unparseable output — never raises. What to do
+about a failed route is the caller's decision: ``output_stream.play_blocking``
+refuses to transmit, because the audio would otherwise play on the system
+default output (usually the speakers) while the rig sits keyed.
 
 Public API:
     is_pipewire_active() -> bool
@@ -41,6 +42,7 @@ Public API:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -169,30 +171,39 @@ def find_pipewire_sink_by_name(name: str | None) -> PipeWireSink | None:
     return None
 
 
-def snapshot_sink_input_ids() -> set[int]:
-    """The set of currently-live pactl sink-input indices.
-
-    Call this immediately *before* opening the PortAudio stream that will
-    be routed — ``route_active_stream_to_sink`` diffs against it to find
-    the one new sink-input our own stream creates. Empty set (never
-    raises) if PipeWire/pactl is unavailable.
-    """
+def _list_sink_inputs() -> dict[int, int | None]:
+    """Every current sink-input as ``{index: owning process id or None}``."""
     if not is_pipewire_active():
-        return set()
+        return {}
     result = _run_pactl(["-f", "json", "list", "sink-inputs"])
     if result is None or result.returncode != 0:
-        return set()
+        return {}
     try:
         raw = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return set()
-    ids: set[int] = set()
+        return {}
+    found: dict[int, int | None] = {}
     for entry in raw:
         try:
-            ids.add(int(entry["index"]))
+            index = int(entry["index"])
         except (KeyError, TypeError, ValueError):
             continue
-    return ids
+        pid: int | None = None
+        # Missing or odd properties just mean "owner unknown".
+        with contextlib.suppress(AttributeError, KeyError, TypeError, ValueError):
+            pid = int(entry["properties"]["application.process.id"])
+        found[index] = pid
+    return found
+
+
+def snapshot_sink_input_ids() -> set[int]:
+    """Return every current PipeWire sink-input's index.
+
+    Call this *before* opening Open-SSTV's own playback stream; the diff
+    against a later snapshot is how ``route_active_stream_to_sink`` finds
+    the one sink-input that is ours. Empty set (never raises) on any failure.
+    """
+    return set(_list_sink_inputs())
 
 
 def route_active_stream_to_sink(
@@ -204,41 +215,43 @@ def route_active_stream_to_sink(
     """Move the sink-input that appeared since ``before_ids`` onto ``target``.
 
     Polls ``pactl list sink-inputs`` for a new index not present in
-    ``before_ids`` — that's Open-SSTV's own just-opened playback stream,
-    identified by process of elimination rather than by name matching
-    (PortAudio's ALSA-pulse-bridge client name varies by build/platform).
-    If more than one new id shows up in the same poll (another app started
-    a stream in the same narrow window), the lowest new index is used —
-    deterministic, and logged so it's diagnosable — since Open-SSTV itself
-    never opens more than one TX OutputStream at a time.
+    ``before_ids`` — that's Open-SSTV's own just-opened playback stream.
+    A new sink-input that reports this process's id is taken at once.
+    Failing that (sandboxes hide the real process id) a *single* new one is
+    taken by process of elimination. Several new ones with no match are
+    ambiguous — another app started a stream in the same narrow window — so
+    keep polling: a notification sound goes away, and moving some other
+    app's audio onto the radio is worse than not transmitting.
 
-    Returns ``False`` (never raises) if no new sink-input appears within
-    ``timeout_s``, or if the move itself fails — the caller's playback
-    simply continues on whatever device it already opened.
+    Returns ``False`` (never raises) if our sink-input can't be identified
+    within ``timeout_s``, or if the move itself fails.
     """
     if not is_pipewire_active():
         return False
     deadline = time.monotonic() + timeout_s
     new_id: int | None = None
+    ambiguous: set[int] = set()
     while time.monotonic() < deadline:
-        after_ids = snapshot_sink_input_ids()
-        new_ids = after_ids - before_ids
-        if new_ids:
-            new_id = min(new_ids)
-            if len(new_ids) > 1:
-                _log.warning(
-                    "route_active_stream_to_sink: %d new sink-inputs appeared "
-                    "at once (%s) — picking the lowest id (%d)",
-                    len(new_ids), sorted(new_ids), new_id,
-                )
+        new = {
+            idx: pid
+            for idx, pid in _list_sink_inputs().items()
+            if idx not in before_ids
+        }
+        ours = [idx for idx, pid in new.items() if pid == os.getpid()]
+        if ours:
+            new_id = max(ours)
+        elif len(new) == 1:
+            new_id = next(iter(new))
+        if new_id is not None:
             break
+        ambiguous = set(new)
         time.sleep(poll_interval_s)
 
     if new_id is None:
         _log.warning(
-            "route_active_stream_to_sink: no new sink-input appeared within "
-            "%.1fs — TX audio stays on the system default output",
-            timeout_s,
+            "route_active_stream_to_sink: could not identify our sink-input "
+            "within %.1fs (new ones seen: %s)",
+            timeout_s, sorted(ambiguous) or "none",
         )
         return False
 

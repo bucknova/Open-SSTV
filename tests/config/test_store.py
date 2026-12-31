@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from open_sstv.config.schema import AppConfig
-from open_sstv.config.store import load_config, save_config
+from open_sstv.config.store import load_config, save_config, unreadable_config
 
 
 def test_round_trip_defaults(tmp_path: Path) -> None:
@@ -539,3 +539,52 @@ def test_stale_fsutil_temp_is_swept_on_load(tmp_path: Path) -> None:
     os.utime(stale, (1_000_000_000, 1_000_000_000))
     assert load_config(path=p).callsign == "W0AEZ"
     assert not stale.exists()
+
+
+# === A config that can't be read must survive the next save ===
+
+
+def _load_unreadable(p: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_open = Path.open
+
+    def deny(self: Path, *args, **kwargs):
+        if self == p:
+            raise PermissionError("denied")
+        return real_open(self, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "open", deny)
+        with pytest.raises(PermissionError):
+            load_config(path=p)
+
+
+def test_save_keeps_a_config_that_could_not_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = tmp_path / "config.toml"
+    save_config(AppConfig(callsign="W0AEZ"), path=p)
+    _load_unreadable(p, monkeypatch)
+    assert unreadable_config() == p
+
+    save_config(AppConfig(), path=p)
+    kept = tmp_path / "config.toml.unreadable"
+    assert load_config(path=kept).callsign == "W0AEZ"
+    assert load_config(path=p).callsign == ""
+
+    # A second bad start must not replace the first backup.
+    _load_unreadable(p, monkeypatch)
+    save_config(AppConfig(), path=p)
+    assert load_config(path=kept).callsign == "W0AEZ"
+    assert (tmp_path / "config.toml.unreadable-2").exists()
+
+
+def test_clean_load_clears_the_unreadable_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = tmp_path / "config.toml"
+    save_config(AppConfig(callsign="W0AEZ"), path=p)
+    _load_unreadable(p, monkeypatch)
+    load_config(path=p)
+    assert unreadable_config() is None
+    save_config(AppConfig(callsign="K1ABC"), path=p)
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["config.toml"]

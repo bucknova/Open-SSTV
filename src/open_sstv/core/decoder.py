@@ -119,9 +119,13 @@ def decode_wav(
 ) -> DecodedImage | None:
     """Decode an audio buffer into a single SSTV image.
 
-    Looks for the first VIS header, dispatches into the right per-mode
-    decoder, and returns the resulting image. Returns ``None`` if no
-    VIS was found or the VIS code isn't a mode in ``MODE_TABLE``.
+    Returns the first image that decodes. A header that isn't a mode in
+    ``MODE_TABLE`` (noise, or a mode we don't support), or whose image is
+    cut short, is skipped and the search goes on behind it, as in the live
+    decoder. Returns ``None`` if nothing in the buffer decodes.
+
+    Works through the buffer a piece at a time, so memory use depends on the
+    length of one image rather than of the whole recording.
 
     Parameters
     ----------
@@ -131,10 +135,70 @@ def decode_wav(
         Sample rate of ``samples`` in Hz. Anything reasonable for SSTV
         works (44.1 kHz and 48 kHz are the common cases).
     """
-    arr = np.asarray(samples, dtype=np.float64)
+    arr = np.asarray(samples)
     if arr.ndim != 1 or arr.size == 0:
         return None
-    arr = _sanitize_audio(arr)
+
+    search_from = 0
+    while (header := _next_header(arr, fs, search_from)) is not None:
+        vis_code, vis_end = header
+        mode = mode_from_vis(vis_code)
+        if mode is not None:
+            image = _decode_image_at(arr, fs, mode, vis_end)
+            if image is not None:
+                return DecodedImage(image=image, mode=mode, vis_code=vis_code)
+        # A false header can end inside the leader of a real one, so keep a
+        # little of what came before.  The rejected header can't be found
+        # again: too little of its own leader is left.
+        search_from = max(search_from + 1, vis_end - int(_HEADER_KEEP_S * fs))
+    return None
+
+
+#: VIS search window for ``decode_wav``, and how far consecutive windows
+#: overlap.  The overlap must exceed one header (910 ms).
+_HEADER_WINDOW_S: float = 30.0
+_HEADER_OVERLAP_S: float = 2.0
+#: Audio kept in front of a rejected header's end.
+_HEADER_KEEP_S: float = 0.2
+#: Context around one image: before the VIS end (for the filters to settle),
+#: and after the nominal end (clock drift; the sync search looks past the
+#: last line).
+_IMAGE_LEAD_S: float = 2.0
+_IMAGE_TAIL_S: float = 2.0
+_IMAGE_STRETCH: float = 1.02
+#: Extend a line grid to the full height only if the sync walk found at
+#: least this much of it.
+_MIN_WALKED_FRACTION: float = 0.75
+
+
+def _next_header(arr: NDArray, fs: int, start: int) -> tuple[int, int] | None:
+    """First VIS header at or after *start*: ``(vis_code, vis_end)``."""
+    window = int(_HEADER_WINDOW_S * fs)
+    step = window - int(_HEADER_OVERLAP_S * fs)
+    while start < arr.size:
+        piece = _sanitize_audio(arr[start : start + window].astype(np.float64))
+        found = detect_vis(_bandpass(piece, fs), fs)
+        if found is not None:
+            return found[0], start + found[1]
+        if start + window >= arr.size:
+            return None
+        start += step
+    return None
+
+
+def _decode_image_at(
+    arr: NDArray, fs: int, mode: Mode, vis_end: int
+) -> Image.Image | None:
+    """Decode the *mode* image whose VIS header ends at sample *vis_end*."""
+    spec = MODE_TABLE[mode]
+    decoder = _PIXEL_DECODERS.get(mode)
+    if decoder is None:
+        return None
+    begin = max(0, vis_end - int(_IMAGE_LEAD_S * fs))
+    image_s = spec.line_time_ms / 1000.0 * spec.height * _IMAGE_STRETCH
+    end = vis_end + int((image_s + _IMAGE_TAIL_S) * fs)
+    piece = _sanitize_audio(arr[begin:end].astype(np.float64))
+    vis_end -= begin
 
     # Bandpass-filter to the SSTV signalling band before demodulation.
     # Without this the Hilbert transform sees noise from DC to Nyquist,
@@ -143,20 +207,19 @@ def decode_wav(
     # mandatory — any group delay would shift sync positions and corrupt
     # the per-line pixel slicing downstream. See ``dsp_utils`` for the
     # edge choices and the empirical measurements.
-    filtered = _bandpass(arr, fs)
-
-    vis_result = detect_vis(filtered, fs)
-    if vis_result is None:
-        return None
-    vis_code, vis_end = vis_result
-
-    mode = mode_from_vis(vis_code)
-    if mode is None:
-        return None
-
-    spec = MODE_TABLE[mode]
-    inst = instantaneous_frequency(filtered, fs)
+    inst = instantaneous_frequency(_bandpass(piece, fs), fs)
     line_starts = _line_grid(mode, spec, inst, fs, vis_end, slant=True)
+    if len(line_starts) >= spec.height * _MIN_WALKED_FRACTION:
+        # The sync walk (Robot 36) stops at the last pulse it found, so a
+        # damaged last line used to cost the whole picture.  The slant fit
+        # the other modes use already covers every line.
+        period = spec.line_time_ms / 1000.0 * fs
+        if len(line_starts) > 1:
+            period = (line_starts[-1] - line_starts[0]) / (len(line_starts) - 1)
+        last, found = line_starts[-1], len(line_starts)
+        line_starts += [
+            int(round(last + k * period)) for k in range(1, spec.height - found + 1)
+        ]
     if len(line_starts) < spec.height:
         return None
     # Reject truncated buffers: slant projection happily extrapolates
@@ -168,13 +231,7 @@ def decode_wav(
     # and the ``line_samples`` after it extends past the encoded end.
     if line_starts[-1] >= inst.size:
         return None
-    decoder = _PIXEL_DECODERS.get(mode)
-    if decoder is None:
-        return None
-    image = decoder(inst, fs, spec, line_starts)
-    if image is None:
-        return None
-    return DecodedImage(image=image, mode=mode, vis_code=vis_code)
+    return decoder(inst, fs, spec, line_starts)
 
 
 def _line_grid(

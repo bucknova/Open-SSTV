@@ -53,6 +53,9 @@ hidden_imports = [
     # segno renders the remote-access pairing QR (lazy import); list it so
     # the pure-Python package is collected into the binary.
     "segno",
+    # FLAC (lazy import, from the ``flac`` extra).  The hooks-contrib hook
+    # copies the libsndfile that ships in the wheel.
+    "soundfile",
 ]
 
 # platformdirs selects an OS-specific backend at runtime via __import__.
@@ -282,7 +285,9 @@ if sys.platform == "darwin":
             "CFBundleVersion": __version__,
             "NSPrincipalClass": "NSApplication",
             "NSHighResolutionCapable": True,
-            "LSMinimumSystemVersion": "11.0",
+            # Set by the wheels pip picks on the build runner: numpy and
+            # scipy need macOS 14, Qt 6.11 needs 13.
+            "LSMinimumSystemVersion": "14.0",
             # Required for RX.  macOS gates *all* audio input behind TCC —
             # including virtual loopback devices like BlackHole that never
             # touch a real microphone.  Without this key macOS refuses to

@@ -9,6 +9,50 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Fixes from a full review of the v0.6.19 code.
+
+### Added
+
+- **Hold RTS high** for Kenwood radios on Direct Serial (Settings →
+  Radio). Radios with hardware flow control, such as the TS-2000, send
+  nothing while RTS is low, so they never answered. Off by default,
+  because RTS keys the transmitter on many interfaces.
+- **A warning when the radio isn't transmitting.** If the radio reports
+  "receiving" for about three seconds during a transmission, the app
+  says so. The transmission goes on.
+
+### Fixed
+
+- **PipeWire: a transmission no longer plays on the wrong output.** If
+  the audio can't be moved to the output you chose, the app stops and
+  unkeys instead of playing the picture through the speakers. Nothing
+  audible is played until the move is confirmed, and another app's
+  stream that starts at the same moment is no longer moved by mistake.
+- **TS-2000 and Elecraft radios on Direct Serial** are now keyed with the
+  command their manuals document. `TX1` keys the TS-2000's sub-receiver
+  band.
+- **FlexRadio:** the receive filter is now on the correct side of the
+  carrier in LSB and DIGL (40 and 80 m).
+- **Decode Audio** skips a header it doesn't know and keeps looking, as
+  live receive does. A damaged last line no longer loses a whole Robot 36
+  picture, and long recordings need far less memory.
+- **Phone photos** load upright on the TX panel, in the gallery and in
+  `open-sstv-encode`.
+- **Remote transmit** survives one or two lost network messages. The
+  station still unkeys 2.5 seconds after the last one. The page also says
+  so when the station refuses to transmit.
+- **FLAC** now works in the downloaded builds.
+- **Settings are no longer lost if the file can't be read** at startup.
+  The app warns you, and keeps the old file if you save.
+- Settings keeps a remote-access address set by hand in the config file.
+- Quitting asks about unsaved template edits.
+- Templates: `rotation_deg`, `italic` and `weight` are now drawn.
+- TCI: the decoder follows a change of audio rate during capture.
+- `open-sstv-decode` reports a damaged FLAC file instead of crashing.
+- The README's install command for Intel Macs works now.
+- The macOS app says it needs macOS 14 or newer. Earlier releases already
+  did, but claimed macOS 11.
+
 ---
 
 ## [0.6.19] — 2026-11-02
