@@ -4201,9 +4201,16 @@ class MainWindow(QMainWindow):
         timer = QTimer()
         timer.setSingleShot(True)
         timer.timeout.connect(loop.quit)
-        for slot in (_on_done, loop.quit):
+        # ``_on_done`` is direct: it only sets a thread-safe Event, and it has
+        # to run before the queued ``loop.quit`` is posted.  When both were
+        # queued, the loop could end first and a worker that had stopped was
+        # reported as wedged.
+        for slot, kind in (
+            (_on_done, Qt.ConnectionType.DirectConnection),
+            (loop.quit, Qt.ConnectionType.QueuedConnection),
+        ):
             try:
-                done_signal.connect(slot, Qt.ConnectionType.QueuedConnection)
+                done_signal.connect(slot, kind)
             except Exception:  # noqa: BLE001 — worker already deleted
                 pass
         QMetaObject.invokeMethod(

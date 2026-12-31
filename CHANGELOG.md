@@ -57,6 +57,8 @@ Fixes from a full review of the v0.6.19 code.
   The app warns you, and keeps the old file if you save.
 - Settings keeps a remote-access address set by hand in the config file.
 - Quitting asks about unsaved template edits.
+- Quitting no longer sometimes logs that the audio input is stuck when it
+  had stopped normally.
 - Templates: `rotation_deg`, `italic` and `weight` are now drawn.
 - TCI: the decoder follows a change of audio rate during capture.
 - `open-sstv-decode` reports a damaged FLAC file instead of crashing.
