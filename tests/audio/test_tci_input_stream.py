@@ -120,3 +120,18 @@ class TestStopAcknowledgement:
         worker.start()
         worker.stop()
         assert events == ["stopped", "finished"]
+
+
+class TestSampleRate:
+    def test_rate_change_lands_between_the_right_chunks(self, qtbot, worker) -> None:
+        events: list[tuple[str, int]] = []
+        worker.sample_rate_changed.connect(lambda r: events.append(("rate", r)))
+        worker.chunk_ready.connect(lambda c: events.append(("chunk", c.size)))
+        worker.start()
+        worker._audio_callback(np.zeros(1, dtype=np.float32), 48_000)
+        worker._audio_callback(np.zeros(2, dtype=np.float32), 48_000)
+        worker._audio_callback(np.zeros(3, dtype=np.float32), 24_000)
+        worker._drain_queue()
+        assert events == [
+            ("rate", 48_000), ("chunk", 1), ("chunk", 2), ("rate", 24_000), ("chunk", 3),
+        ]

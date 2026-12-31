@@ -148,6 +148,7 @@ from open_sstv.audio.devices import (
     find_input_device_by_name,
     find_output_device_by_name,
 )
+from open_sstv.audio.file_io import flac_missing_text
 from open_sstv.audio.input_stream import (
     DEFAULT_BLOCKSIZE,
     InputStreamWorker,
@@ -158,6 +159,7 @@ from open_sstv.config.schema import AppConfig
 from open_sstv.config.store import last_corrupt_backup, load_config, save_config
 from open_sstv.core.modes import Mode
 from open_sstv.fsutil import atomic_write_bytes
+from open_sstv.image_io import upright
 from open_sstv.logbook import QSO, LogbookCoordinator, QsoLoggingError, UdpQsoLogger
 from open_sstv.logbook.coordinator import mode_display_name
 from open_sstv.radio.band_plan import (
@@ -630,6 +632,7 @@ class MainWindow(QMainWindow):
         parent: QMainWindow | None = None,
         *,
         config_corrupt_backup: Path | None = None,
+        config_unreadable: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Open-SSTV")
@@ -877,6 +880,8 @@ class MainWindow(QMainWindow):
         #: it as the re-entry guard would skip teardown entirely and leave
         #: worker threads running into window destruction — a qFatal abort.
         self._teardown_complete: bool = False
+        #: Set by ``close_without_prompts``: the app is quitting regardless.
+        self._skip_close_prompts: bool = False
         #: Source file of the in-flight offline decode (audit #4): its
         #: mtime stamps the logbook draft instead of "now", and the
         #: draft gets no rig frequency.
@@ -1162,6 +1167,7 @@ class MainWindow(QMainWindow):
         self._tx_worker.error.connect(self._on_tx_error)
         self._tx_worker.error_occurred.connect(self._handle_worker_error)
         self._tx_worker.rig_disconnected.connect(self._on_radio_disconnected)
+        self._tx_worker.rig_not_transmitting.connect(self._on_rig_not_transmitting)
 
         # --- Wire RX signals ---
         # Private start/stop dispatch signals → audio worker slots.
@@ -1329,6 +1335,24 @@ class MainWindow(QMainWindow):
                     "\n\nIf you recently hand-edited it, fix the syntax "
                     "error there and copy it back. Otherwise, re-enter "
                     "your callsign and devices in Settings.",
+                ),
+            )
+
+        # A settings file that exists but couldn't be opened (permissions, a
+        # network home that wasn't mounted yet).  Say so before the user
+        # re-enters everything; ``save_config`` keeps the original.
+        if config_unreadable is not None:
+            QTimer.singleShot(
+                0,
+                lambda: QMessageBox.warning(
+                    self,
+                    "Settings could not be read",
+                    "Your settings file could not be opened, so Open-SSTV is "
+                    f"using defaults for now:\n{config_unreadable}\n\n"
+                    "To get your settings back, close Open-SSTV, make the "
+                    "file readable and start it again.\n\n"
+                    "If you change any settings now, the old file is kept "
+                    "next to the new one with “.unreadable” in its name.",
                 ),
             )
 
@@ -1579,6 +1603,7 @@ class MainWindow(QMainWindow):
             try:
                 img = Image.open(path)
                 img.load()
+                img = upright(img)
             except Exception as exc:  # noqa: BLE001 — bad file must not key the rig
                 _log.warning("remote TX: cannot load %s: %s", path, exc)
                 self._remote_tx_abandon()
@@ -2585,6 +2610,16 @@ class MainWindow(QMainWindow):
         if self._waterfall_window is not None:
             self._waterfall_window.set_sample_rate(rate)
 
+    @Slot(int)
+    def _on_tci_sample_rate_changed(self, rate: int) -> None:
+        """The TCI server delivers audio at *rate*; the decoder follows itself."""
+        if rate == self._rx_decoder_rate:
+            return
+        _log.info("TCI audio rate changed: %d -> %d Hz", self._rx_decoder_rate, rate)
+        self._rx_decoder_rate = rate
+        if self._waterfall_window is not None:
+            self._waterfall_window.set_sample_rate(rate)
+
     # === TX slots ===
 
     @Slot(object, object)
@@ -2940,6 +2975,12 @@ class MainWindow(QMainWindow):
         # RX stays gated until then too: resuming RX here decoded whatever
         # the receiver heard while the rig was still keyed.
         self._maybe_unlock_rig_controls()
+
+    @Slot(str)
+    def _on_rig_not_transmitting(self, message: str) -> None:
+        """The rig says it's receiving while we transmit: tell the operator."""
+        self._tx_panel.set_status(message)
+        self.statusBar().showMessage(message, 15000)
 
     # === RX slots ===
 
@@ -3447,10 +3488,7 @@ class MainWindow(QMainWindow):
                 sf.write(buf, arr, sample_rate, subtype="PCM_16", format="FLAC")
             atomic_write_bytes(out_path, buf.getvalue())
         except ImportError:
-            _fail(
-                "FLAC recording requires the 'soundfile' package.\n"
-                'Install it with:  pip install "open-sstv[flac]"'
-            )
+            _fail(flac_missing_text())
             return None
         except (OSError, RuntimeError, ValueError, wave.Error) as exc:
             # RuntimeError: soundfile's LibsndfileError used to escape the
@@ -3876,6 +3914,7 @@ class MainWindow(QMainWindow):
                 baud_rate=self._config.rig_baud_rate,
                 ci_v_address=self._config.rig_civ_address,
                 ptt_line=self._config.rig_ptt_line,
+                kenwood_rts_high=self._config.rig_kenwood_rts_high,
             )
         except RigError as exc:
             self._radio_panel.set_connection_error()
@@ -4255,6 +4294,12 @@ class MainWindow(QMainWindow):
         new.stopped.connect(self._on_rx_stopped)
         new.error.connect(self._on_rx_audio_error)
         new.stream_error.connect(self._on_audio_device_lost)
+        if isinstance(new, TciInputStreamWorker):
+            # Straight to the RX worker, from the same thread as
+            # ``chunk_ready``, so the decoder switches rate exactly between
+            # the last old-rate chunk and the first new-rate one.
+            new.sample_rate_changed.connect(self._rx_worker.set_sample_rate)
+            new.sample_rate_changed.connect(self._on_tci_sample_rate_changed)
 
         # Reconnect the dispatch signals to the new worker.
         self._request_start_capture.disconnect()
@@ -4620,6 +4665,11 @@ class MainWindow(QMainWindow):
             setattr(self, attr_thread, None)
             setattr(self, attr_worker, None)
 
+    def close_without_prompts(self) -> None:
+        """Close because the app is quitting (signal, logout): never ask."""
+        self._skip_close_prompts = True
+        self.close()
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 — Qt API
         # closeEvent fires twice in ordinary use: once for the window's own
         # close, once from ``app.aboutToQuit`` (wired in app.py).  The first
@@ -4632,6 +4682,13 @@ class MainWindow(QMainWindow):
         # do on a second pass, so return before touching any of it.
         if self._teardown_complete:
             event.accept()
+            return
+        # Unsaved template edits get the same Save / Discard / Cancel prompt
+        # as closing their editor.  Not once the app is already quitting
+        # (``close_without_prompts``): it can't be cancelled then, and a
+        # dialog would hold up the unkey below.
+        if not self._skip_close_prompts and not self._tx_panel.close_editors():
+            event.ignore()
             return
         # No more RX auto-resume attempts once shutdown starts.
         self._audio_recovery_timer.stop()

@@ -13,8 +13,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from open_sstv.radio.exceptions import RigCommandError
-from open_sstv.radio.serial_rig import IcomCIVRig, KenwoodRig, YaesuRig
+from open_sstv.radio.exceptions import RigCommandError, RigConnectionError
+from open_sstv.radio.serial_rig import (
+    IcomCIVRig,
+    KenwoodRig,
+    YaesuRig,
+    create_serial_rig,
+)
 
 
 @pytest.fixture
@@ -370,6 +375,8 @@ def _make_kenwood_rig() -> KenwoodRig:
     r._baud_rate = 9600
     r._lock = threading.Lock()
     r._ser = None
+    r._rts_high = False
+    r._model_id = "021"  # TS-590S
     return r
 
 
@@ -402,6 +409,85 @@ class TestKenwoodSetPtt:
         r.set_ptt(True)
         mock_ser.write.assert_called_once_with(b"TX1;")
         mock_ser.read.assert_not_called()
+
+
+class _FakeKenwoodPort:
+    """A serial port with a Kenwood behind it that answers ``ID;``."""
+
+    def __init__(self, model_id: str, needs_rts: bool = False) -> None:
+        self._model_id = model_id
+        self._needs_rts = needs_rts
+        self._out = b""
+        self.rts = True  # pyserial's default
+        self.dtr = True
+        self.sent: list[bytes] = []
+
+    def open(self) -> None: ...
+
+    def close(self) -> None: ...
+
+    def reset_input_buffer(self) -> None:
+        self._out = b""
+
+    @property
+    def in_waiting(self) -> int:
+        return len(self._out)
+
+    def write(self, data: bytes) -> int:
+        self.sent.append(data)
+        if data == b"ID;" and (self.rts or not self._needs_rts):
+            self._out = f"ID{self._model_id};".encode()
+        return len(data)
+
+    def read(self, n: int = 1) -> bytes:
+        out, self._out = self._out[:n], self._out[n:]
+        return out
+
+
+class TestKenwoodModelDifferences:
+    @pytest.mark.parametrize(
+        ("model_id", "key"),
+        [
+            ("021", b"TX1;"),  # TS-590S: data input
+            ("019", b"TX0;"),  # TS-2000: TX1 would key the sub-receiver band
+            ("017", b"TX;"),   # Elecraft K3/KX, and a K4 in K40 mode
+            ("0", b"TX;"),     # Elecraft K4 in K41 mode
+        ],
+    )
+    def test_key_command_follows_the_radio(
+        self, monkeypatch: pytest.MonkeyPatch, model_id: str, key: bytes
+    ) -> None:
+        port = _FakeKenwoodPort(model_id)
+        monkeypatch.setattr("open_sstv.radio.serial_rig.serial.Serial", lambda: port)
+        rig = create_serial_rig("Kenwood / Elecraft", "/dev/null")
+        rig.open()
+        rig.ping()
+        rig.set_ptt(True)
+        rig.set_ptt(False)
+        assert port.sent == [b"ID;", key, b"RX;"]
+
+    def test_rts_stays_low_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """RTS keys the radio on many interfaces, so it needs an opt-in."""
+        port = _FakeKenwoodPort("019", needs_rts=True)
+        monkeypatch.setattr("open_sstv.radio.serial_rig.serial.Serial", lambda: port)
+        rig = create_serial_rig("Kenwood / Elecraft", "/dev/null")
+        rig.open()
+        assert port.rts is False
+        with pytest.raises(RigConnectionError, match="Hold RTS high"):
+            rig.ping()
+
+    def test_rts_high_reaches_a_flow_controlled_radio(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        port = _FakeKenwoodPort("019", needs_rts=True)
+        monkeypatch.setattr("open_sstv.radio.serial_rig.serial.Serial", lambda: port)
+        rig = create_serial_rig(
+            "Kenwood / Elecraft", "/dev/null", kenwood_rts_high=True
+        )
+        rig.open()
+        rig.ping()
+        assert port.rts is True
+        assert port.dtr is False
 
 
 class TestKenwoodQuestionMarkError:

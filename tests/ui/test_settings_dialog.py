@@ -569,6 +569,17 @@ class TestRemoteTab:
         dlg._remote_lan.setChecked(True)
         assert dlg.result_config().remote_host == "0.0.0.0"
 
+    @pytest.mark.parametrize("host", ["192.168.1.20", "::1"])
+    def test_hand_set_bind_address_survives_a_save(self, qtbot, host: str) -> None:
+        cfg = AppConfig(callsign="W0AEZ", remote_enabled=True, remote_host=host)
+        dlg = SettingsDialog(config=cfg, rig_connected=False)
+        qtbot.addWidget(dlg)
+        assert dlg._remote_lan.isChecked() is (host != "::1")
+        assert dlg.result_config().remote_host == host
+        dlg._remote_lan.toggle()
+        other = "127.0.0.1" if host != "::1" else "0.0.0.0"
+        assert dlg.result_config().remote_host == other
+
     def test_token_stripped(self, qtbot) -> None:
         cfg = AppConfig(callsign="W0AEZ")
         dlg = SettingsDialog(config=cfg, rig_connected=False)
@@ -1188,3 +1199,17 @@ class TestRigctldSerialLine:
             launch.return_value.pid = 1
             dialog._launch_rigctld()
         assert launch.call_args.args[-1] == {"serial_handshake": "None"}
+
+
+def test_kenwood_rts_option_round_trips_and_shows_for_kenwood_only(qtbot) -> None:
+    cfg = AppConfig(
+        rig_connection_mode="serial",
+        rig_serial_protocol="Kenwood / Elecraft",
+        rig_kenwood_rts_high=True,
+    )
+    dlg = SettingsDialog(config=cfg, rig_connected=False)
+    qtbot.addWidget(dlg)
+    assert dlg.result_config().rig_kenwood_rts_high is True
+    assert not dlg._kenwood_rts_check.isHidden()
+    dlg._serial_protocol_combo.setCurrentText("Yaesu CAT")
+    assert dlg._kenwood_rts_check.isHidden()

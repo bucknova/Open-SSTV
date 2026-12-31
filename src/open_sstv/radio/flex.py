@@ -105,6 +105,10 @@ def normalize_flex_mode(mode: str) -> str:
 _LINK_FAILED = -1
 
 
+#: Flex modes whose passband lies below the carrier.
+_LOWER_SIDEBAND_MODES: frozenset[str] = frozenset({"LSB", "DIGL"})
+
+
 class FlexRig:
     """Direct SmartSDR TCP control of a FlexRadio 6000-series radio.
 
@@ -266,10 +270,12 @@ class FlexRig:
             f"mode={validate_mode_token(normalize_flex_mode(mode))}"
         )
         if passband_hz > 0:
-            # Flex expresses the filter as absolute edges around the carrier.
-            self._command(
-                f"filt {self._slice} 0 {int(passband_hz)}"
-            )
+            # Flex expresses the filter as absolute edges around the carrier,
+            # low edge first, so a lower-sideband filter is negative.
+            width = int(passband_hz)
+            lower = normalize_flex_mode(mode) in _LOWER_SIDEBAND_MODES
+            low, high = (-width, 0) if lower else (0, width)
+            self._command(f"filt {self._slice} {low} {high}")
 
     def get_ptt(self) -> bool:
         # Also the liveness probe the TX health monitor leans on: it only

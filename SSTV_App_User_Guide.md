@@ -638,6 +638,7 @@ Open the settings dialog via **File > Settings** (or the menu shortcut). It has 
 | Serial Port | Serial port path (editable dropdown listing detected ports) | (empty) |
 | Baud Rate | 4800, 9600, 19200, 38400, 57600, or 115200 | 9600 |
 | CI-V Address | Icom CI-V hex address (shown only for Icom protocol) | 0x94 |
+| Hold RTS high | Kenwood only: turn on if a radio with hardware flow control (TS-2000) never answers. Leave off if RTS keys your PTT | Off |
 | CI-V Preset | Dropdown of common Icom radios to auto-fill the CI-V address | (none) |
 | PTT Line | DTR or RTS (shown only for PTT-only mode) | DTR |
 | rigctld Host | Hostname or IP address of the rigctld daemon | localhost |
@@ -1057,6 +1058,7 @@ If either file is missing or empty, the app creates it with default values on fi
 
 - Verify the serial port, baud rate, and protocol match your radio's settings.
 - For Icom radios, ensure the CI-V address matches your radio's configuration (check your radio's menu settings for CI-V address). The most common address for the IC-7300 is 0x94.
+- For Kenwood radios over Direct Serial, if the port and baud rate are right but the radio never answers, turn on **Hold RTS high** in Settings > Radio. Radios with hardware flow control, such as the TS-2000, send nothing while RTS is low. Leave it off if your interface uses RTS for PTT: it would key the radio for as long as you're connected.
 - Some radios require you to enable the serial port or USB connection in their menu settings.
 - On macOS, use `/dev/cu.*` ports, not `/dev/tty.*`.
 - Use the "Test Serial Connection" button to diagnose.
@@ -1075,7 +1077,7 @@ If either file is missing or empty, the app creates it with default values on fi
 - Increase the output gain if the level is very low.
 - If using a USB audio interface, make sure it is selected as the output device — not your computer's built-in speakers.
 - On macOS, check System Settings > Sound to ensure the correct output device is active.
-- On Linux with PipeWire, if you route audio to your radio through a virtual sink, select that named sink (labelled "(PipeWire)") rather than "System default" — see [11.1 Choosing Audio Devices](#111-choosing-audio-devices). If transmission audio doesn't reach the sink, confirm `pactl` is installed (part of any standard PipeWire desktop) and check the log for a "routed" or "no new sink-input appeared" message.
+- On Linux with PipeWire, if you route audio to your radio through a virtual sink, select that named sink (labelled "(PipeWire)") rather than "System default" — see [11.1 Choosing Audio Devices](#111-choosing-audio-devices). If the audio can't be moved to that sink, Open-SSTV stops the transmission instead of playing it through your default output. In that case, confirm `pactl` is installed (part of any standard PipeWire desktop) and check the log for a "route_active_stream_to_sink" message.
 
 **ALC doesn't move during Test Tone or transmission**
 

@@ -123,3 +123,17 @@ class TestAsciiTokens:
         assert srv.token != bad
         assert token_is_strong(srv.token)
         assert bad not in caplog.text
+
+
+def test_heartbeat_survives_two_lost_beats() -> None:
+    """At 1.5 s against a 2.5 s limit, one lost beat ended a transmission."""
+    import re
+
+    from open_sstv.remote.control import HEARTBEAT_TIMEOUT_S
+    from open_sstv.remote.page import render_page
+
+    page = render_page()
+    beat = page[page.index("function startHb") : page.index("function stopHb")]
+    interval_ms = int(re.search(r"\}, (\d+)\);\s*\}\s*$", beat).group(1))
+    assert 3 * interval_ms / 1000 < HEARTBEAT_TIMEOUT_S
+    assert "if (r.status)" in beat  # no answer at all is not a refusal

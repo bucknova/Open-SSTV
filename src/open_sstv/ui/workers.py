@@ -301,6 +301,11 @@ _RIG_HEALTH_INTERVAL_S: float = 1.0
 #: 1 s cadence still catches a real unplug within a few seconds.
 _RIG_HEALTH_FAIL_THRESHOLD: int = 3
 
+#: How many checks in a row must say "receiving" during TX before the
+#: operator is warned.  Several, because the first reads can still show the
+#: state from just before the rig keyed.
+_RIG_UNKEYED_THRESHOLD: int = 3
+
 #: Hamlib ``RPRT`` codes that mean "rigctld is up but has lost the radio"
 #: — v0.6.14 sweep.  A rigctld whose radio was unplugged or powered off
 #: answers every ping with ``RPRT -5`` (RIG_ETIMEOUT) or ``-6``
@@ -343,6 +348,12 @@ class _RigHealthMonitor:
         self._rig = rig
         self._stop = threading.Event()
         self.failure: Exception | None = None
+        #: Set when the rig has answered "receiving" on
+        #: ``_RIG_UNKEYED_THRESHOLD`` checks in a row while we transmit.
+        #: Cleared if it reports transmitting again.
+        self.not_transmitting: bool = False
+        #: Whether the rig has reported transmitting at least once.
+        self.was_keyed: bool = False
         self._thread = threading.Thread(
             target=self._run, name="sstv-rig-health", daemon=True
         )
@@ -357,9 +368,10 @@ class _RigHealthMonitor:
 
     def _run(self) -> None:
         consecutive = 0
+        unkeyed = 0
         while not self._stop.wait(_RIG_HEALTH_INTERVAL_S):
             try:
-                self._rig.get_ptt()
+                keyed = self._rig.get_ptt()
             except RigCommandError as exc:
                 if exc.rprt is not None and exc.rprt not in _RIG_LINK_DOWN_RPRT:
                     # The backend replied with a clean rejection code:
@@ -380,6 +392,12 @@ class _RigHealthMonitor:
                 last = exc
             else:
                 consecutive = 0
+                if keyed:
+                    self.was_keyed = True
+                    unkeyed = 0
+                else:
+                    unkeyed += 1
+                self.not_transmitting = unkeyed >= _RIG_UNKEYED_THRESHOLD
                 continue
             _log.warning(
                 "rig health ping failed (%d/%d): %s",
@@ -521,6 +539,10 @@ class TxWorker(QObject):
     #: mid-transmission).  Delivered to the GUI thread so ``_on_radio_disconnected``
     #: can update the radio panel immediately, without waiting for TX to finish.
     rig_disconnected = Signal()
+    #: The rig answers, but says it isn't transmitting although we keyed it.
+    #: A warning only: the transmission goes on, because some radios don't
+    #: report every kind of PTT.
+    rig_not_transmitting = Signal(str)
     #: Emitted with each audio chunk during playback so the waterfall can
     #: show the TX signal.  Chunk is int16 PCM (post-gain, pre-device-write).
     tx_audio_chunk = Signal(object)
@@ -625,6 +647,8 @@ class TxWorker(QObject):
         #: Latches after the first MME warning so the advice is logged once
         #: per worker rather than on every transmission.
         self._mme_warned: bool = False
+        #: The rig already reported as never keying (warn once per rig).
+        self._never_keyed_rig: Rig | None = None
         # When set, TX audio is routed via this TCI connection instead of
         # PortAudio.  Accepts any object with a send_tx_audio_chunk() method
         # (duck-typed so workers.py doesn't import from radio.tci).
@@ -1506,6 +1530,29 @@ class TxWorker(QObject):
             health_monitor = _RigHealthMonitor(rig)
             health_monitor.start()
 
+        unkeyed_warned = False
+
+        def _warn_if_not_transmitting(monitor: _RigHealthMonitor) -> None:
+            nonlocal unkeyed_warned
+            if unkeyed_warned or not monitor.not_transmitting:
+                return
+            unkeyed_warned = True
+            if monitor.was_keyed:
+                message = (
+                    "The radio went back to receive during the transmission. "
+                    "Check its time-out timer and SWR protection."
+                )
+            elif self._never_keyed_rig is rig:
+                return  # already said so for this connection
+            else:
+                self._never_keyed_rig = rig
+                message = (
+                    "The radio reports that it isn't transmitting. "
+                    "Check the PTT settings and the radio."
+                )
+            _log.warning("TX: %s", message)
+            self.rig_not_transmitting.emit(message)
+
         def _rig_health_check() -> None:
             """Re-raise the monitor's failure, if any. Never blocks.
 
@@ -1513,7 +1560,10 @@ class TxWorker(QObject):
             We emit signals before re-raising so the GUI thread updates
             the radio panel immediately rather than waiting for TX to finish.
             """
-            if health_monitor is None or health_monitor.failure is None:
+            if health_monitor is None:
+                return
+            if health_monitor.failure is None:
+                _warn_if_not_transmitting(health_monitor)
                 return
             exc = health_monitor.failure
             self.error.emit(f"Rig disconnected during transmission: {exc}")
@@ -2279,19 +2329,13 @@ class RxWorker(QObject):
             self.error.emit(f"Decoder exception: {exc}")
             return
 
-        # OP-22 defensive guard: ``Decoder.feed`` auto-resets to IDLE
-        # after emitting one ``ImageComplete`` so at most one per feed
-        # is the contract.  If a future change violates that, the
-        # second complete would reach ``_dispatch`` with
-        # ``consume_last_buffer()`` already drained to None and would
-        # silently emit the progressive image instead of the (possibly
-        # slant-corrected) re-decode.  Fail loudly instead.
-        complete_count = sum(1 for e in events if isinstance(e, ImageComplete))
-        assert complete_count <= 1, (
-            f"Decoder.feed returned {complete_count} ImageComplete events "
-            "in a single flush — the Decoder contract is at most one per "
-            "feed (it auto-resets to IDLE).  Investigate core.decoder "
-            "before weakening this assertion."
+        # One flush can finish more than one image: the decoder feeds what
+        # follows a finished image straight back in, so a long backlog may
+        # hold a second complete one.  It keeps only the *last* image's
+        # audio, so hand that audio to the last ``ImageComplete`` and let
+        # earlier ones go out as decoded (no recording, no re-decode).
+        last_complete = next(
+            (e for e in reversed(events) if isinstance(e, ImageComplete)), None
         )
 
         if not events and not self._decoding:
@@ -2311,7 +2355,7 @@ class RxWorker(QObject):
 
         decoded = False
         for event in events:
-            self._dispatch(event)
+            self._dispatch(event, has_audio=event is last_complete)
             if isinstance(event, ImageStarted):
                 self._decoding = True
             elif isinstance(event, ImageComplete):
@@ -2490,7 +2534,12 @@ class RxWorker(QObject):
         if self._decoding:
             self._check_rx_watchdog()
 
-    def _dispatch(self, event: object) -> None:
+    def _dispatch(self, event: object, *, has_audio: bool = True) -> None:
+        """Forward one decoder event to the UI.
+
+        ``has_audio=False`` marks an ``ImageComplete`` whose recording the
+        decoder no longer holds.
+        """
         if isinstance(event, ImageStarted):
             # v0.1.36: start the per-transmission watchdog timer.
             # ``_last_progress_time`` is also seeded so the no-progress
@@ -2528,7 +2577,7 @@ class RxWorker(QObject):
         elif isinstance(event, ImageComplete):
             # Always free the retained raw audio buffer (memory, regardless of
             # whether we re-decode from it).
-            raw = self._decoder.consume_last_buffer()
+            raw = self._decoder.consume_last_buffer() if has_audio else None
             if raw is not None and isinstance(raw, np.ndarray) and raw.size > 0:
                 # M13: ``raw`` is consumed by two paths from here — the
                 # ``rx_audio_ready`` slot writes it to disk on the GUI

@@ -252,6 +252,57 @@ def test_health_consecutive_failures_trip(monkeypatch: pytest.MonkeyPatch) -> No
     assert isinstance(m.failure, OSError)
 
 
+def test_health_reports_a_rig_that_never_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    m = _run_monitor(_FlakyRig([False] * 1000), monkeypatch, 0.2)
+    assert m.failure is None
+    assert m.not_transmitting
+    assert not m.was_keyed
+
+
+def test_health_reports_a_rig_that_drops_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    m = _run_monitor(_FlakyRig([True, True] + [False] * 1000), monkeypatch, 0.2)
+    assert m.not_transmitting
+    assert m.was_keyed
+
+
+def test_health_ignores_a_brief_receive_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    m = _run_monitor(_FlakyRig([False, False, True, False, False]), monkeypatch, 0.2)
+    assert not m.not_transmitting
+
+
+def test_not_transmitting_warns_without_ending_the_tx(
+    qapp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workers, "_RIG_HEALTH_INTERVAL_S", 0.01)
+    monkeypatch.setattr(
+        "open_sstv.ui.workers.encode",
+        lambda *_a, **_k: np.zeros(100, dtype=np.int16),
+    )
+
+    def play(*_args, periodic_check, **_kwargs) -> None:
+        for _ in range(10):
+            time.sleep(0.02)
+            periodic_check()
+
+    monkeypatch.setattr("open_sstv.ui.workers.output_stream.play_blocking", play)
+    rig = MagicMock()
+    rig.get_ptt.return_value = False
+    w = TxWorker(rig=rig, ptt_delay_s=0)
+    log = _signals(w)
+    warnings: list[str] = []
+    completed: list[int] = []
+    w.rig_not_transmitting.connect(warnings.append)
+    w.transmission_complete.connect(lambda: completed.append(1))
+    image = Image.new("RGB", (320, 240))
+    w.transmit(image, Mode.ROBOT_36)
+    w.transmit(image, Mode.ROBOT_36)
+    assert completed == [1, 1]
+    assert log["error"] == []
+    # Some radios never report PTT: one warning per connection, not per TX.
+    assert len(warnings) == 1
+    assert "isn't transmitting" in warnings[0]
+
+
 class _AlwaysRaisingRig:
     name = "always"
 

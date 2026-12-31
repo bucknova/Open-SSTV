@@ -246,7 +246,7 @@ class TestPipeWireSinkRouting:
                 samples, 48000, route_to_pipewire_sink=self._TARGET
             )
         mock_play.assert_not_called()
-        assert len(created[0].writes) == 1
+        assert len(created) == 1
 
     def test_snapshot_taken_before_stream_opens(self) -> None:
         """The before/after diff routing relies on is only valid if the
@@ -284,12 +284,11 @@ class TestPipeWireSinkRouting:
         # the router, not a fresh one taken after.
         mock_route.assert_called_once_with(self._TARGET, {1, 2})
 
-    def test_routing_failure_does_not_raise_or_abort_playback(self) -> None:
-        """A failed route (pactl missing, timeout, ambiguous, ...) must
-        degrade to Open-SSTV's existing behaviour — play on the system
-        default — never abort the transmission."""
+    def test_routing_failure_plays_nothing_and_raises(self) -> None:
+        """A failed route (pactl missing, timeout, ambiguous, ...) used to
+        leave the rig keyed while the picture played from the speakers."""
         sr = 48000
-        samples = np.zeros(sr // 10 * 3, dtype=np.int16)
+        samples = np.full(sr // 10 * 3, 1000, dtype=np.int16)
         patcher, created = _patch_output_stream()
         with (
             patcher,
@@ -301,12 +300,44 @@ class TestPipeWireSinkRouting:
                 "open_sstv.audio.output_stream.route_active_stream_to_sink",
                 return_value=False,
             ),
+            pytest.raises(output_stream.AudioRoutingError, match="'Radio'"),
         ):
             output_stream.play_blocking(
                 samples, sr, route_to_pipewire_sink=self._TARGET
             )
-        # All 3 chunks still got written despite the routing failure.
-        assert len(created[0].writes) == 3
+        assert created[0].aborted
+        assert not any(w.any() for w in created[0].writes)
+        assert output_stream.is_tx_active() is False
+
+    def test_silent_until_routed_then_plays_every_sample(self) -> None:
+        """The start of the VIS header must not go to the default output."""
+        samples = np.arange(1, 14401, dtype=np.int16)
+        patcher, created = _patch_output_stream()
+        silent_writes: list[int] = []
+
+        def slow_route(*_args) -> bool:
+            time.sleep(0.05)
+            assert not any(w.any() for w in created[0].writes)
+            silent_writes.append(len(created[0].writes))
+            return True
+
+        with (
+            patcher,
+            patch(
+                "open_sstv.audio.output_stream.snapshot_sink_input_ids",
+                return_value=set(),
+            ),
+            patch(
+                "open_sstv.audio.output_stream.route_active_stream_to_sink",
+                side_effect=slow_route,
+            ),
+        ):
+            output_stream.play_blocking(
+                samples, 48000, route_to_pipewire_sink=self._TARGET
+            )
+        assert silent_writes[0] > 0
+        played = np.concatenate([w[:, 0] for w in created[0].writes])
+        np.testing.assert_array_equal(played[played != 0], samples)
 
     def test_device_param_ignored_in_favor_of_system_default(self) -> None:
         """sd.OutputStream must open with device=None (system default)
